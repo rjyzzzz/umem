@@ -1,0 +1,6 @@
+{
+  "name": "umem",
+  "private": true,
+  "type": "module",
+  "description": "统一记忆库：跨会话合并记忆，按人的权限 × 内容敏感度分级访问"
+}

@@ -1,0 +1,10 @@
+{
+  "name": "impression-extract",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "印象抽取管线：对话分段 → 过滤 → LLM 抽取 → evidence 逐字校验 → 入库",
+  "engines": {
+    "node": ">=22"
+  }
+}

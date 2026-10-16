@@ -1,0 +1,29 @@
+# 运行时与本地数据
+*.db
+*.db-journal
+*.db-wal
+*.log
+*.jsonl
+
+# 凭据与本地配置 —— 绝不提交
+.secrets/
+*.key
+*.token
+token
+*.pem
+config.json
+config.*.json
+!config.example.json
+
+# 依赖与缓存
+node_modules/
+__pycache__/
+*.pyc
+.cache/
+.vscode/
+.idea/
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini

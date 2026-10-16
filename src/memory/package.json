@@ -1,0 +1,13 @@
+{
+  "name": "impression-memory",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "印象记忆库：存储与分析他人对用户的评价（课题核心模块，零第三方依赖）",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test ."
+  }
+}

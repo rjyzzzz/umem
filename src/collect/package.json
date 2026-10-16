@@ -1,0 +1,10 @@
+{
+  "name": "qq-collect",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "QQ 消息采集与喂料：OneBot 只读采集 → JSONL → 喂进印象抽取管线",
+  "engines": {
+    "node": ">=22"
+  }
+}

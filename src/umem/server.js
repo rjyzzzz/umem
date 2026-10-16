@@ -1,0 +1,411 @@
+import { createServer } from 'node:http';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname, resolve, basename } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { UnifiedMemory } from './service.js';
+import { migrateFromSocialV2 } from './migrate.js';
+
+const VERSION = '1.0.0';
+
+// 读取或创建 API token，文件权限 0600
+function loadOrCreateToken(tokenPath) {
+  if (existsSync(tokenPath)) {
+    const existing = readFileSync(tokenPath, 'utf8').trim();
+    // ★ 空 / 仅空白的 token 文件会让 `provided === token` 在缺 Authorization 头时
+    //   恒成立（'' === ''）—— 认证完全失效。绝不返回空串，为空就重新生成。
+    if (existing) return existing;
+  }
+  const dir = dirname(tokenPath);
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true });
+  }
+  const token = randomBytes(32).toString('base64url');
+  writeFileSync(tokenPath, token, { mode: 0o600 });
+  return token;
+}
+
+// 统一 JSON 响应
+function sendJson(res, status, obj) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(obj));
+}
+
+// 请求体上限：本地服务也要挡，否则超大 body 能把进程内存吃光
+const MAX_BODY_BYTES = 1 << 20; // 1 MiB
+const MAX_MEMORY_TEXT = 64 * 1024; // 单条记忆正文上限
+
+// 读取 POST JSON body
+async function readBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) throw { status: 413, message: '请求体过大' };
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw { status: 400, message: '无效的 JSON 请求体' };
+  }
+}
+
+// 根据错误信息映射 HTTP 状态码
+function mapError(err) {
+  const msg = err?.message || String(err);
+  // ★ 优先采纳抛出方【声明的 status】。
+  //   原来只按消息文本正则猜状态码，导致 service 抛的 400（输入校验）、
+  //   readBody 抛的 413（请求体过大）全都落进兜底的 500 —— 冒烟测试抓到的。
+  const declared = Number(err?.status);
+  if (Number.isFinite(declared) && declared >= 400 && declared < 600) {
+    return { status: declared, message: msg };
+  }
+  if (/权限|permission|unauthorized|cannot/i.test(msg)) return { status: 403, message: msg };
+  if (/not found|不存在|找不到|未找到/i.test(msg)) return { status: 404, message: msg };
+  if (/missing|缺少|invalid|无效|无效/i.test(msg)) return { status: 400, message: msg };
+  return { status: 500, message: msg };
+}
+
+export function startServer({ port = 3110, dbPath, tokenPath, now, affinity }) {
+  const token = loadOrCreateToken(tokenPath);
+  const svc = new UnifiedMemory({ dbPath, now, affinity });
+  // ★ 必须在这里建表。schema.sql 全是 IF NOT EXISTS，重复调用安全。
+  //   漏了这步的话，指向全新 dbPath 起服务会全线 500（no such table: person）——
+  //   生产一直没暴露，只因我总是先手动跑过 cli.js init。冒烟测试抓到的。
+  svc.init();
+
+  async function handler(req, res) {
+    const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+    const path = url.pathname;
+
+    try {
+      // 健康检查，免鉴权
+      if (req.method === 'GET' && path === '/health') {
+        const stats = svc.stats();
+        // ★ /health 免鉴权，所以【不能】带上 switches：
+        //   那会告诉本机任何进程「哪个群/哪个人被管理员单独关掉了好感度」。
+        //   只给计数与分布，够用来做健康检查了。
+        const { switches, ...affPublic } = svc.affinityStats();
+        return sendJson(res, 200, { ok: true, version: VERSION, stats, affinity: affPublic });
+      }
+
+      // 鉴权
+      const authHeader = req.headers.authorization || '';
+      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (provided !== token) {
+        return sendJson(res, 403, { ok: false, error: '鉴权失败' });
+      }
+
+      if (req.method === 'GET' && path === '/api/persons') {
+        return sendJson(res, 200, { ok: true, persons: svc.listPersons() });
+      }
+
+      if (req.method === 'GET' && path.startsWith('/api/person/')) {
+        const id = decodeURIComponent(path.slice('/api/person/'.length));
+        const person = svc.getPerson(id);
+        if (!person) return sendJson(res, 404, { ok: false, error: '未找到该人员' });
+        return sendJson(res, 200, { ok: true, person });
+      }
+
+      if (req.method === 'POST' && path === '/api/person') {
+        const body = await readBody(req);
+        if (!body.personId) return sendJson(res, 400, { ok: false, error: '缺少 personId' });
+        const person = svc.upsertPerson({
+          personId: body.personId,
+          display: body.display,
+          role: body.role,
+          accessLevel: body.accessLevel !== undefined ? Number(body.accessLevel) : undefined,
+        });
+        return sendJson(res, 200, { ok: true, person });
+      }
+
+      if (req.method === 'POST' && path === '/api/person/grant') {
+        const body = await readBody(req);
+        if (!body.personId) return sendJson(res, 400, { ok: false, error: '缺少 personId' });
+        if (body.accessLevel === undefined) return sendJson(res, 400, { ok: false, error: '缺少 accessLevel' });
+        const person = svc.grant(body.personId, Number(body.accessLevel), body.note);
+        return sendJson(res, 200, { ok: true, person });
+      }
+
+      if (req.method === 'POST' && path === '/api/memory') {
+        const body = await readBody(req);
+        if (!body.text) return sendJson(res, 400, { ok: false, error: '缺少 text' });
+        const memory = svc.remember(body);
+        return sendJson(res, 200, { ok: true, memory });
+      }
+
+      if (req.method === 'GET' && path === '/api/recall') {
+        const as = url.searchParams.get('as');
+        if (!as) return sendJson(res, 400, { ok: false, error: '缺少 as' });
+        const q = url.searchParams.get('q') || undefined;
+        const kindsRaw = url.searchParams.get('kinds');
+        const kinds = kindsRaw ? kindsRaw.split(',').filter(Boolean) : undefined;
+        const subject = url.searchParams.get('subject') || undefined;
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        // weighted=1：按权重选（不是最新 N 条），perKind 可单独指定每个 kind 的条数
+        const weighted = url.searchParams.get('weighted') === '1' || url.searchParams.get('weighted') === 'true';
+        const perKindRaw = url.searchParams.get('perKind');
+        const perKind = perKindRaw !== null && perKindRaw !== '' ? Number(perKindRaw) : undefined;
+        const result = svc.recall({ as, query: q, kinds, subject, limit, weighted, perKind });
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      if (req.method === 'GET' && path === '/api/about') {
+        const subject = url.searchParams.get('subject');
+        const as = url.searchParams.get('as');
+        if (!subject) return sendJson(res, 400, { ok: false, error: '缺少 subject' });
+        if (!as) return sendJson(res, 400, { ok: false, error: '缺少 as' });
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        const items = svc.about(subject, { as, limit });
+        return sendJson(res, 200, { ok: true, items });
+      }
+
+      if (req.method === 'POST' && path === '/api/forget') {
+        const body = await readBody(req);
+        if (!body.id) return sendJson(res, 400, { ok: false, error: '缺少 id' });
+        if (!body.as) return sendJson(res, 400, { ok: false, error: '缺少 as' });
+        svc.forget(body.id, { as: body.as });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'POST' && path === '/api/migrate/socialv2') {
+        const body = await readBody(req);
+        if (!body.path) return sendJson(res, 400, { ok: false, error: '缺少 path' });
+        // ★ 原来直接用 body.path —— 持有 token 就能让它读任意路径文件。
+        //   只接受指向 social-v2.json 的路径，挡住目录遍历 / 任意文件读取。
+        const resolved = resolve(String(body.path));
+        if (basename(resolved).toLowerCase() !== 'social-v2.json') {
+          return sendJson(res, 403, { ok: false, error: 'path 只允许指向 social-v2.json' });
+        }
+        const result = migrateFromSocialV2(svc, resolved);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      if (req.method === 'GET' && path === '/api/stats') {
+        return sendJson(res, 200, { ok: true, stats: svc.stats(), affinity: svc.affinityStats() });
+      }
+
+      if (req.method === 'GET' && path === '/api/audit') {
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 50;
+        return sendJson(res, 200, { ok: true, audit: svc.audit(limit) });
+      }
+
+      // ── 好感度 ────────────────────────────────────────────────────
+      // 注意：这里【不校验身份】。谁在说话、对谁，全由桥接服务端判定后作为
+      // originKey / personId 传进来（桥接持有服务 token，AI 摸不到这一层）。
+
+      if (req.method === 'GET' && path === '/api/affinity') {
+        const originKey = url.searchParams.get('originKey');
+        const personId = url.searchParams.get('personId');
+        if (!originKey) return sendJson(res, 400, { ok: false, error: '缺少 originKey' });
+        if (!personId) return sendJson(res, 400, { ok: false, error: '缺少 personId' });
+        return sendJson(res, 200, { ok: true, affinity: svc.affinityOf({ originKey, personId }) });
+      }
+
+      if (req.method === 'GET' && path === '/api/affinity/list') {
+        const originKey = url.searchParams.get('originKey');
+        if (!originKey) return sendJson(res, 400, { ok: false, error: '缺少 originKey' });
+        return sendJson(res, 200, { ok: true, items: svc.affinityList(originKey) });
+      }
+
+      if (req.method === 'GET' && path === '/api/affinity/person') {
+        const personId = url.searchParams.get('personId');
+        if (!personId) return sendJson(res, 400, { ok: false, error: '缺少 personId' });
+        return sendJson(res, 200, { ok: true, items: svc.affinityByPerson(personId) });
+      }
+
+      if (req.method === 'GET' && path === '/api/affinity/enabled') {
+        const originKey = url.searchParams.get('originKey');
+        if (!originKey) return sendJson(res, 400, { ok: false, error: '缺少 originKey' });
+        return sendJson(res, 200, { ok: true, enabled: svc.affinityEnabled(originKey) });
+      }
+
+      if (req.method === 'POST' && path === '/api/affinity/adjust') {
+        const body = await readBody(req);
+        if (!body.originKey) return sendJson(res, 400, { ok: false, error: '缺少 originKey' });
+        if (!body.personId) return sendJson(res, 400, { ok: false, error: '缺少 personId' });
+
+        // ★ 两处必须显式挡掉，都是冒烟测试实测抓到的真 bug：
+        //
+        //   1. `null` 必须等价于「没给」。JSON 客户端常把可选字段写成 null，
+        //      而 Number(null) === 0 —— 会被当成「管理员手动设成 0」把好感度清零。
+        //      实测 {absolute:null} 从 50 直接变 0；{delta:5,absolute:null} 也不走 delta。
+        //
+        //   2. 非数字绝不能落进 clamp。clampAffinity(NaN) 会返回初始值 50，
+        //      于是 {absolute:'abc'} 把现值强行改写成 50，还算作一次有效变动
+        //      并吃掉 AI 的 24h 额度。宁可 400，也不要静默改数据。
+        const hasAbsolute = body.absolute !== undefined && body.absolute !== null;
+        const hasDelta = body.delta !== undefined && body.delta !== null;
+        if (!hasAbsolute && !hasDelta) {
+          return sendJson(res, 400, { ok: false, error: 'delta 与 absolute 至少要给一个' });
+        }
+
+        let absolute;
+        let delta;
+        if (hasAbsolute) {
+          absolute = Number(body.absolute);
+          if (!Number.isFinite(absolute)) {
+            return sendJson(res, 400, { ok: false, error: 'absolute 必须是数字' });
+          }
+          if (absolute < 0 || absolute > 100) {
+            return sendJson(res, 400, { ok: false, error: 'absolute 必须在 0~100 之间' });
+          }
+        } else {
+          delta = Number(body.delta);
+          if (!Number.isFinite(delta)) {
+            return sendJson(res, 400, { ok: false, error: 'delta 必须是数字' });
+          }
+        }
+
+        const result = svc.affinityAdjust({
+          originKey: body.originKey,
+          personId: body.personId,
+          delta,
+          absolute,
+          reason: body.reason,
+          actor: body.actor,
+          source: body.source,
+        });
+        return sendJson(res, 200, { ok: true, affinity: result });
+      }
+
+      if (req.method === 'GET' && path === '/api/affinity/history') {
+        const originKey = url.searchParams.get('originKey') || undefined;
+        const personId = url.searchParams.get('personId') || undefined;
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 50;
+        return sendJson(res, 200, {
+          ok: true,
+          items: svc.affinityHistory({ originKey, personId, limit }),
+        });
+      }
+
+      if (req.method === 'GET' && path === '/api/affinity/switches') {
+        return sendJson(res, 200, { ok: true, switches: svc.affinitySwitches() });
+      }
+
+      if (req.method === 'POST' && path === '/api/affinity/switch') {
+        const body = await readBody(req);
+        if (!body.scope) return sendJson(res, 400, { ok: false, error: '缺少 scope' });
+        if (typeof body.enabled !== 'boolean') {
+          return sendJson(res, 400, { ok: false, error: 'enabled 必须是布尔值' });
+        }
+        const result = svc.affinitySetSwitch({
+          scope: body.scope,
+          enabled: body.enabled,
+          note: body.note,
+          actor: body.actor,
+        });
+        return sendJson(res, 200, { ok: true, switch: result });
+      }
+
+      // ── 世界书（World Book）────────────────────────────────────────
+      // 设计稿 §6.1。鉴权沿用上面的 token 机制（走到这里说明已经过了鉴权）。
+
+      if (req.method === 'GET' && path === '/api/worldbook/list') {
+        const items = svc.worldBookList({
+          bookId: url.searchParams.get('bookId') || undefined,
+          q: url.searchParams.get('q') || undefined,
+          limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined,
+          includeDisabled: url.searchParams.get('includeDisabled') !== '0',
+        });
+        return sendJson(res, 200, { ok: true, items, stats: svc.worldBookStats() });
+      }
+
+      if (req.method === 'GET' && path === '/api/worldbook/injections') {
+        const originKey = url.searchParams.get('originKey') || undefined;
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        return sendJson(res, 200, { ok: true, items: svc.worldBookInjections(originKey, limit) });
+      }
+
+      if (req.method === 'POST' && path === '/api/worldbook/entry') {
+        const body = await readBody(req);
+        if (!body.id) return sendJson(res, 400, { ok: false, error: '缺少 id' });
+        const entry = svc.worldBookUpsert(body);
+        return sendJson(res, 200, { ok: true, entry });
+      }
+
+      if (req.method === 'POST' && path === '/api/worldbook/entry/delete') {
+        const body = await readBody(req);
+        if (!body.id) return sendJson(res, 400, { ok: false, error: '缺少 id' });
+        // 软删（enabled=0）。真删只走 CLI/测试，HTTP 不暴露。
+        const result = svc.worldBookDelete(body.id);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      if (req.method === 'POST' && path === '/api/worldbook/resolve') {
+        const body = await readBody(req);
+        // ★ 这里故意【默认只算不写】：调试接口被反复调用不该污染注入记账。
+        //   需要记账时显式传 record:true（桥接的唤醒路径用它）。
+        const result = svc.worldBookResolve({
+          scanText: body.scanText ?? '',
+          originKey: body.originKey ?? '',
+          options: body.options ?? {},
+          record: body.record === true,
+          turn: body.turn ?? 0,
+        });
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      if (req.method === 'POST' && path === '/api/worldbook/inject') {
+        const body = await readBody(req);
+        if (!body.originKey) return sendJson(res, 400, { ok: false, error: '缺少 originKey' });
+        const result = svc.worldBookInject({
+          originKey: body.originKey,
+          entryIds: body.entryIds ?? [],
+          turn: body.turn,
+        });
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      return sendJson(res, 404, { ok: false, error: '未找到接口' });
+    } catch (err) {
+      const { status, message } = mapError(err);
+      return sendJson(res, status, { ok: false, error: message });
+    }
+  }
+
+  const server = createServer(handler);
+
+  // ★ 过期记忆清理：启动一次 + 之后每小时一次。
+  //   以前 purgeExpired() 只有单测在调，线上根本没人跑 —— 于是 expires_at 形同虚设，
+  //   实测 main 库里躺着 181 小时前的待办和 8 条每日状态更新，全都在每轮唤醒里被注入。
+  const sweep = () => {
+    try {
+      const n = svc.purgeExpired();
+      if (n > 0) console.log(`[umem] 清理过期记忆 ${n} 条`);
+    } catch (error) {
+      console.error('[umem] 清理过期记忆失败:', error?.message ?? error);
+    }
+  };
+  sweep();
+  const purgeTimer = setInterval(sweep, 60 * 60 * 1000);
+  purgeTimer.unref?.();
+  // ★ listen() 是异步的。若调用方【解构】port（const { port } = startServer(...)），
+  //   会在 listen 完成前就读 getter，拿到 null 后回退成传入值（传 0 时就是 0）——
+  //   冒烟测试踩到 EADDRNOTAVAIL。用 ready 明确等待真实端口。
+  const ready = new Promise((resolveReady, rejectReady) => {
+    server.once('listening', () => resolveReady(server.address()?.port ?? port));
+    server.once('error', rejectReady);
+  });
+  server.listen(port, '127.0.0.1');
+
+  return {
+    server,
+    ready,
+    get port() {
+      return server.address()?.port || port;
+    },
+    close() {
+      return new Promise((resolve, reject) => {
+        server.close((err) => {
+          svc.close();
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    },
+  };
+}
