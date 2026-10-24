@@ -116,18 +116,33 @@
 HTTP 校验器 `validateMemoryInput()` 只在请求体里**真的出现** `expiresAt` 时才写这个键，
 因此 `{"expiresAt": null}` 与不传 `expiresAt` 在语义上是两件事。
 
-**结构迁移**：`schema_migration` 表记录已执行迁移；`Store.init()` 在 exec schema 之后运行迁移，
-每条迁移整体在一个事务里，失败不记账（下次启动重试）。首个迁移 `2026-10-23-01-memory-dedup-key`
-负责「合并重复行 → 删除旧索引 → 建新索引」。合并规则：
+**结构迁移与升级**：`schema_migration` 表记录已执行迁移；`Store.init()` 在 exec schema 之后运行迁移，
+每条迁移整体在一个事务里，失败不记账（下次启动重试）。
+
+| 迁移 | 作用 |
+|---|---|
+| `2026-10-23-01-memory-dedup-key` | 合并重复行 → 删除旧索引 → 建新索引 |
+| `2026-10-24-02-merge-hardening` | 对「已跑过 01」的库重扫残留重复；改用新的 expires / 冲突审计规则 |
+
+合并规则（02 起）：
 
 - 保留 id 最小行；`sensitivity` 取 max；任一行为 `active` 则结果 `active`；
 - `created_at` 取最早、`updated_at` 取最晚；
-- **`expires_at`**：只要有一行为 `NULL`（永不过期）结果就是 `NULL`；否则取最晚的过期时间
-  —— 绝不因为某一行已过期而把 active 记录永久隐藏；
-- `origin_key` / `origin_kind` / `evidence` / `evidence_ref` / `extra`：保留行优先，
-  冲突值**写入审计**（`action='migration-merge'`，`detail.conflicts` 记录各字段的多个取值），
-  绝不静默丢弃；`extra` 做浅合并，缺的键从其他行补齐；
-- 迁移结果（合并组数 / 行数 / 冲突数）记录在 `store.migrationReports`。
+- **`expires_at` 策略**：组内存在未过期时间 → 取**最晚的未过期时间**（保证可见）；
+  全部已过期 → 取最晚的过期时间（如实保留）；全为 `NULL` → `NULL`。
+  **有限 TTL 优先于「永久」**：不再因为某一行是 NULL 就把整条记忆永久化，
+  避免敏感内容因一次合并被永久保留。采用的策略记入审计 `detail.expiresPolicy`
+  （`future-max` / `expired-max` / `all-null`）与 `migrationReports[id].expiresPolicies`。
+- `origin_key` / `origin_kind` / `evidence` / `evidence_ref` / `extra`：保留行优先；
+  `extra` 浅合并补齐缺失键；冲突**写入审计**但不复制原文 ——
+  `detail.conflicts[field] = { count, lengths, hashes, kept }`（hash = SHA-256 前 12 位），
+  `extra` 只记冲突键名与数量。
+- 合并会额外登记「敏感且永久」的 active 条目 id（`migration-audit`），供运维复核。
+- 迁移结果记录在 `store.migrationReports`；也可用 `node src/umem/cli.js repair-dedup` 幂等重跑。
+
+> **升级前必须备份** `umem.db`、`umem.db-wal`、`umem.db-shm`。
+> 01 阶段已经合并丢失的字段值（例如被覆盖的 evidence）**无法自动恢复**；
+> 02 只能按新规则处理仍存在的重复行，并保证今后正确。
 
 ## 5. 各文件职责
 
@@ -555,6 +570,38 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 
 **主令牌 = 服务身份 = 完全信任**：它必须能注入真实说话人，否则桥接无法工作。
 因此主令牌只应交给桥接进程，不能给插件、子代理或 AI；需要给第三方读权限时，用普通令牌。
+
+### 8.2 普通令牌的资源白名单
+
+普通令牌只代表**一个具体的人**，因此只允许访问下面这些资源（其余一律 403，
+错误信息为「普通令牌无权访问该接口」）：
+
+| 方法 | 路径 | 规则 |
+|---|---|---|
+| GET | `/api/recall`、`/api/about` | 允许（ACL 按绑定身份裁剪） |
+| GET | `/api/affinity`、`/api/affinity/person`、`/api/affinity/history` | 仅当 `personId` == 绑定身份 |
+| GET | `/api/affinity/enabled` | 允许（只返回开关布尔值） |
+| GET | `/api/person/:id` | 仅当 `id` == 绑定身份 |
+| POST | `/api/memory` | 允许，`author` 强制为绑定身份 |
+| POST | `/api/forget` | 允许（ACL 按绑定身份判断可删） |
+
+**明确拒绝**：`/api/persons`（全量人员）、`/api/stats`、`/api/audit`、
+`/api/affinity/list`（全会话好感度）、`/api/affinity/switches`、
+`/api/affinity/adjust`（任何人的好感度写入，含自己）、`/api/affinity/switch`、
+所有 `/api/worldbook/*` 写入与读取、`/api/person` 与 `/api/person/grant`、
+`/api/migrate/socialv2`。
+
+> 为什么普通令牌连「自己的好感度」也不能写：好感度是服务端对会话的记账，
+> 不是用户可自报的字段；写入口径必须与 `as` 同级（§6.9）。需要写入请走主令牌/管理令牌。
+
+### 8.3 迁移文件路径边界
+
+`POST /api/migrate/socialv2` 只接受**真实路径位于允许目录内**的 `social-v2.json`：
+
+- 默认允许目录 = 数据库文件所在目录；可用 `UMEM_MIGRATE_DIR` 追加一个目录；
+- 校验用 `realpath`（解析符号链接）+ `statSync().isFile()`，
+  目录外路径、`../` 穿越、指向目录外的符号链接、错误 basename 全部 403；
+- 该接口同时受管理令牌保护（见 §8）。
 
 ## 9. 输入校验与错误码（第三批）
 

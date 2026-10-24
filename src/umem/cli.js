@@ -47,6 +47,7 @@ function usage() {
   list [--as qq:x] [--json]
   forget <id> --as qq:x
   migrate-socialv2 [--path D:/dsh/qq-bridge/state/social-v2.json]
+  repair-dedup                         幂等修复：重扫重复行并重建索引（会打印合并/冲突统计）
   affinity list <会话key>                          某会话的全部好感度
   affinity get <会话key> <QQ号>
   affinity add <会话key> <QQ号> <Δ> [--reason X]   按增量调整（受单次幅度与 24h 额度限制）
@@ -274,6 +275,18 @@ async function main() {
         const { imported, created, reactivated, skipped, actualNew } =
           await migrateFromSocialV2(svc, path);
         out({ ok: true, imported, created, reactivated, skipped, actualNew, path }, json);
+      } finally {
+        svc.close();
+      }
+      return;
+    }
+
+    if (cmd === 'repair-dedup') {
+      const svc = openSvc();
+      try {
+        // 幂等：内部按 (kind, subject, text) 重扫，合并规则与迁移 02 完全一致。
+        const report = svc.store.transaction(() => svc.store.repairMemoryDedup());
+        out({ ok: true, ...report }, json);
       } finally {
         svc.close();
       }

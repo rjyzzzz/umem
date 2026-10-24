@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
-import { dirname, resolve, basename } from 'node:path';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, realpathSync } from 'node:fs';
+import { dirname, resolve, basename, relative, isAbsolute } from 'node:path';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { UnifiedMemory } from './service.js';
 import { migrateFromSocialV2 } from './migrate.js';
@@ -74,6 +74,111 @@ function tokenMatches(provided, expected) {
   const a = createHash('sha256').update(provided).digest();
   const b = createHash('sha256').update(expected).digest();
   return timingSafeEqual(a, b);
+}
+
+/**
+ * 普通令牌（用户身份）可访问的资源白名单。
+ *
+ * 设计口径：普通令牌只代表「一个具体的人」，因此只允许：
+ * - 受 ACL 约束的读：recall / about；
+ * - 自己的记忆写入与遗忘（author 由服务端强制为绑定身份）；
+ * - 只与「自己」相关的好感度读取（personId 必须等于绑定身份）；
+ * - 读取自己的 person 记录。
+ *
+ * 不在白名单里的（世界书写入/删除/resolve/inject、好感度开关、人员管理、
+ * 迁移、统计、审计、persons 全量列表、所有人的好感度）一律 403。
+ */
+export function clientAllowed(method, path, url, clientAs) {
+  if (method === 'GET') {
+    if (path === '/api/recall' || path === '/api/about') return true;
+    if (path === '/api/affinity/enabled') return true;
+    if (path === '/api/affinity' || path === '/api/affinity/person' || path === '/api/affinity/history') {
+      return url.searchParams.get('personId') === clientAs;
+    }
+    if (path.startsWith('/api/person/')) {
+      let id;
+      try {
+        id = decodeURIComponent(path.slice('/api/person/'.length));
+      } catch {
+        return false;
+      }
+      return id === clientAs;
+    }
+    return false;
+  }
+  if (method === 'POST') {
+    return path === '/api/memory' || path === '/api/forget';
+  }
+  return false;
+}
+
+function httpFail(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+/**
+ * 解析并校验 social-v2 迁移文件路径。
+ *
+ * 旧实现只检查 basename —— 持有管理令牌就能让它读任意目录下的同名文件。
+ * 现在要求：
+ * 1. 必须是已存在的普通文件（不是目录/设备）；
+ * 2. basename 必须是 social-v2.json；
+ * 3. **真实路径**（realpath，解析符号链接后）必须位于允许的迁移目录内
+ *    —— 目录外路径、路径穿越、指向目录外的符号链接全部拒绝。
+ *
+ * @param {string} rawPath 调用方给的路径
+ * @param {string[]} allowedDirs 允许的目录（真实路径会再解析一次）
+ * @returns {string} 校验后的真实文件路径
+ */
+export function resolveMigrationPath(rawPath, allowedDirs = []) {
+  if (typeof rawPath !== 'string' || rawPath.trim() === '') {
+    throw httpFail(400, 'path 必须是字符串');
+  }
+
+  let realFile;
+  try {
+    realFile = realpathSync(resolve(rawPath));
+  } catch {
+    throw httpFail(403, 'path 指向的文件不存在或不可读取');
+  }
+
+  if (basename(realFile).toLowerCase() !== 'social-v2.json') {
+    throw httpFail(403, 'path 只允许指向 social-v2.json');
+  }
+
+  let stat;
+  try {
+    stat = statSync(realFile);
+  } catch {
+    throw httpFail(403, 'path 指向的文件不可读取');
+  }
+  if (!stat.isFile()) {
+    throw httpFail(403, 'path 必须是普通文件');
+  }
+
+  const inside = (Array.isArray(allowedDirs) ? allowedDirs : [])
+    .filter(Boolean)
+    .some((dir) => {
+      let realDir;
+      try {
+        realDir = realpathSync(dir);
+      } catch {
+        return false;
+      }
+      const rel = relative(realDir, realFile);
+      return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+    });
+
+  if (!inside) {
+    throw httpFail(
+      403,
+      'path 必须位于允许的迁移目录内（默认数据库目录，可用 UMEM_MIGRATE_DIR 追加）'
+    );
+  }
+
+  return realFile;
 }
 
 // 统一 JSON 响应
@@ -165,6 +270,11 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
 
   // 只读+管理：这些接口只给运维/CLI 用，AI 的对话链路不需要。
   const ADMIN_PATHS = new Set(['/api/person', '/api/person/grant', '/api/migrate/socialv2', '/api/audit']);
+  // 迁移文件允许目录：数据库所在目录 + 可选 UMEM_MIGRATE_DIR。
+  // 真实路径解析与符号链接检查在 resolveMigrationPath() 里做。
+  const migrateDirs = [];
+  if (dbPath) migrateDirs.push(dirname(resolve(String(dbPath))));
+  if (process.env.UMEM_MIGRATE_DIR) migrateDirs.push(resolve(process.env.UMEM_MIGRATE_DIR));
   const svc = new UnifiedMemory({ dbPath, now, affinity });
   // ★ 必须在这里建表。schema.sql 全是 IF NOT EXISTS，重复调用安全。
   //   漏了这步的话，指向全新 dbPath 起服务会全线 500（no such table: person）——
@@ -209,7 +319,15 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
         }
       }
 
-      // ★ 普通令牌 = 用户身份：不允许指定 as / actor / source，由服务端钉死。
+      // ★ 普通令牌的资源白名单：只允许「自己的身份 + 受 ACL 约束的读写」。
+      if (isClientToken && !clientAllowed(req.method, path, url, resolvedClientAs)) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: '普通令牌无权访问该接口（资源范围见 CONTRACT §8.2）',
+        });
+      }
+
+      // ★ 普通令牌 = 用户身份：不允许指定 as / actor / source / author，由服务端钉死。
       const forbid = (message) => {
         const error = new Error(message);
         error.status = 403;
@@ -234,10 +352,18 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
         if (body.actor !== undefined && String(body.actor) !== resolvedClientAs) {
           forbid('普通令牌不能指定 actor（身份由服务端绑定）');
         }
+        if (body.author !== undefined && String(body.author) !== resolvedClientAs) {
+          forbid('普通令牌不能指定 author（只能写自己的记忆）');
+        }
         if (body.source !== undefined && body.source !== 'ai') {
           forbid('普通令牌不能指定 source（只能是 ai）');
         }
-        return { ...body, as: resolvedClientAs, actor: resolvedClientAs };
+        return {
+          ...body,
+          as: resolvedClientAs,
+          actor: resolvedClientAs,
+          author: resolvedClientAs,
+        };
       };
 
       if (req.method === 'GET' && path === '/api/persons') {
@@ -311,13 +437,10 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
 
       if (req.method === 'POST' && path === '/api/migrate/socialv2') {
         const body = await readScopedBody();
-        if (!body.path) return sendJson(res, 400, { ok: false, error: '缺少 path' });
-        // ★ 原来直接用 body.path —— 持有 token 就能让它读任意路径文件。
-        //   只接受指向 social-v2.json 的路径，挡住目录遍历 / 任意文件读取。
-        const resolved = resolve(String(body.path));
-        if (basename(resolved).toLowerCase() !== 'social-v2.json') {
-          return sendJson(res, 403, { ok: false, error: 'path 只允许指向 social-v2.json' });
-        }
+        // ★ 只允许读取「迁移目录内的 social-v2.json」：
+        //   真实路径必须位于数据库目录（或 UMEM_MIGRATE_DIR）内，
+        //   目录外路径 / 路径穿越 / 指向目录外的符号链接一律拒绝。
+        const resolved = resolveMigrationPath(body.path, migrateDirs);
         const result = migrateFromSocialV2(svc, resolved);
         return sendJson(res, 200, { ok: true, ...result });
       }

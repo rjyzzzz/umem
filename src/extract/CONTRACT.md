@@ -213,7 +213,8 @@ export function createStubLlm(responses) -> LlmFn
 - **响应体上限**：先看 `Content-Length`，再按实际累计字节数兜底（默认 1 MiB），超限拒绝解析
 - **输入上限**：`prompt.length > maxInputChars` 直接拒绝发送（不截断——截断会破坏 evidence 溯源）
 - 返回 `choices[0].message.content`；若该字段为空但有 `reasoning_content`，**抛错而不是拿 reasoning**（教训：kimi 系会把内容写进 reasoning，导致 JSON 解析失败）
-- 错误信息不得包含 key 或完整用户内容
+- 错误信息不得包含 key 或完整用户内容；HTTP 错误只给**状态码 + 响应字节数 + 重试信息**，
+  **绝不回显供应商错误正文**（错误体可能包含用户 prompt / 聊天内容）。
 
 ---
 

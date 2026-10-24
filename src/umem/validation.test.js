@@ -5,7 +5,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { startServer, mapError } from './server.js';
+import { startServer, mapError, resolveMigrationPath } from './server.js';
 import { UnifiedMemory } from './service.js';
 import { LIMITS } from './validate.js';
 
@@ -441,6 +441,85 @@ test('世界书：历史 v2 条目可原样编辑，但不能把字段从默认�
     assert.equal(cleared.cooldownTurns, 0);
   } finally {
     u.close();
+  }
+});
+
+test('迁移路径：只允许迁移目录内的 social-v2.json（真实路径检查）', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-path-'));
+  const inside = path.join(root, 'inside');
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(inside);
+  fs.mkdirSync(outside);
+
+  const good = path.join(inside, 'social-v2.json');
+  fs.writeFileSync(good, '{}');
+  const outsideFile = path.join(outside, 'social-v2.json');
+  fs.writeFileSync(outsideFile, '{}');
+  const wrongName = path.join(inside, 'other.json');
+  fs.writeFileSync(wrongName, '{}');
+
+  try {
+    assert.equal(resolveMigrationPath(good, [inside]), fs.realpathSync(good));
+
+    assert.throws(() => resolveMigrationPath(outsideFile, [inside]), /迁移目录/);
+    assert.throws(
+      () => resolveMigrationPath(path.join(inside, '..', 'outside', 'social-v2.json'), [inside]),
+      /迁移目录/
+    );
+    assert.throws(() => resolveMigrationPath(wrongName, [inside]), /social-v2\.json/);
+    assert.throws(
+      () => resolveMigrationPath(path.join(inside, 'missing.json'), [inside]),
+      /不存在/
+    );
+
+    // 符号链接：目录内的 social-v2.json 指向目录外 → 必须被真实路径检查挡住
+    const sub = path.join(inside, 'sub');
+    fs.mkdirSync(sub);
+    const link = path.join(sub, 'social-v2.json');
+    let symlinkOk = true;
+    try {
+      fs.symlinkSync(outsideFile, link);
+    } catch {
+      symlinkOk = false; // Windows 无权限时跳过（不算失败）
+    }
+    if (symlinkOk) {
+      assert.throws(() => resolveMigrationPath(link, [inside]), /迁移目录/);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('迁移接口：目录内文件可迁移，目录外 403', async () => {
+  const ctx = await setup();
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-outside-'));
+  try {
+    const good = path.join(ctx.dir, 'social-v2.json');
+    fs.writeFileSync(
+      good,
+      JSON.stringify({ 'group:1': { activeTopics: [{ text: '迁移话题' }] } }),
+      'utf8'
+    );
+    const ok = await call(ctx.base, '/api/migrate/socialv2', {
+      token: ctx.token,
+      method: 'POST',
+      body: { path: good },
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.created, 1);
+
+    const outside = path.join(outsideDir, 'social-v2.json');
+    fs.writeFileSync(outside, '{}', 'utf8');
+    const denied = await call(ctx.base, '/api/migrate/socialv2', {
+      token: ctx.token,
+      method: 'POST',
+      body: { path: outside },
+    });
+    assert.equal(denied.status, 403);
+    assert.match(denied.json.error, /迁移目录/);
+  } finally {
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+    await teardown(ctx);
   }
 });
 

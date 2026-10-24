@@ -214,6 +214,50 @@ test('超时：重试到上限后失败，错误可读且不含 key', async () =
   );
 });
 
+test('错误响应正文包含用户文本时，错误信息不得回显', async () => {
+  await withServer(
+    (req, res) => {
+      req.resume();
+      res.writeHead(400, { 'content-type': 'text/plain' });
+      // 模拟供应商把用户 prompt / 聊天内容回显在错误体里
+      res.end('invalid request: 用户的私密聊天内容 SECRET-USER-TEXT');
+    },
+    async (base) => {
+      await assert.rejects(
+        () => makeLlm(base)('prompt', { system: 's' }),
+        (err) => {
+          assert.match(err.message, /HTTP 400/);
+          assert.equal(err.message.includes('SECRET-USER-TEXT'), false, '不得回显用户内容');
+          assert.equal(err.message.includes('私密'), false, '不得回显用户内容');
+          return true;
+        }
+      );
+    }
+  );
+});
+
+test('5xx 重试耗尽后：错误只含状态/重试次数，不含正文', async () => {
+  await withServer(
+    (req, res) => {
+      req.resume();
+      res.writeHead(503, { 'content-type': 'text/plain' });
+      res.end('upstream echoed: SECRET-USER-TEXT');
+    },
+    async (base, state) => {
+      await assert.rejects(
+        () => makeLlm(base)('prompt', { system: 's' }),
+        (err) => {
+          assert.match(err.message, /HTTP 503/);
+          assert.match(err.message, /已重试 2 次/);
+          assert.equal(err.message.includes('SECRET-USER-TEXT'), false);
+          return true;
+        }
+      );
+      assert.equal(state.hits, 3);
+    }
+  );
+});
+
 // ── runner ──────────────────────────────────────────────────────
 let passed = 0;
 const failures = [];

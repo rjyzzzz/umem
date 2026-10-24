@@ -298,16 +298,60 @@ test('迁移：已执行过的迁移不会重复执行', () => {
   const dbPath = path.join(dir, 'db.sqlite');
   const s1 = new Store({ dbPath, now: () => FIXED_NOW });
   s1.init();
-  const applied = s1.db.prepare('SELECT id FROM schema_migration').all();
-  assert.equal(applied.length, 1);
-  assert.equal(applied[0].id, '2026-10-23-01-memory-dedup-key');
+  const applied = s1.db.prepare('SELECT id FROM schema_migration ORDER BY id').all();
+  assert.deepEqual(
+    applied.map((row) => row.id),
+    ['2026-10-23-01-memory-dedup-key', '2026-10-24-02-merge-hardening']
+  );
   s1.close();
 
   const s2 = new Store({ dbPath, now: () => FIXED_NOW });
   s2.init();
-  assert.equal(s2.db.prepare('SELECT COUNT(*) AS c FROM schema_migration').get().c, 1);
+  assert.equal(s2.db.prepare('SELECT COUNT(*) AS c FROM schema_migration').get().c, 2);
   s2.close();
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('旧迁移已执行后升级：02 迁移仍会执行并修复残留重复', () => {
+  const { dir, dbPath } = makeLegacyDb([
+    { origin_key: 'group:1', expires_at: FIXED_NOW + 1000 },
+    { origin_key: 'group:2', expires_at: null },
+  ]);
+
+  // 模拟「旧版本已经跑过 01」：手工写迁移记录（表可能还没建）
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(
+    'CREATE TABLE IF NOT EXISTS schema_migration (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)'
+  );
+  raw
+    .prepare('INSERT INTO schema_migration (id, applied_at) VALUES (?, ?)')
+    .run('2026-10-23-01-memory-dedup-key', FIXED_NOW);
+  raw.close();
+
+  const store = new Store({ dbPath, now: () => FIXED_NOW });
+  store.init();
+  try {
+    const ids = store.db
+      .prepare('SELECT id FROM schema_migration ORDER BY id')
+      .all()
+      .map((row) => row.id);
+    assert.deepEqual(ids, [
+      '2026-10-23-01-memory-dedup-key',
+      '2026-10-24-02-merge-hardening',
+    ]);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM memory').get().c, 1, '残留重复应被合并');
+
+    const report = store.migrationReports['2026-10-24-02-merge-hardening'];
+    assert.equal(report.mergedGroups, 1);
+    assert.equal(report.mergedRows, 1);
+
+    // 新策略：有限 TTL（未来）优先于 NULL
+    const row = store.db.prepare('SELECT * FROM memory').get();
+    assert.equal(row.expires_at, FIXED_NOW + 1000);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function ftsRowIdsRaw(store) {
@@ -405,7 +449,7 @@ function makeLegacyDb(rows) {
   return { dir, dbPath };
 }
 
-test('迁移合并：expires_at 不会保留过期值把 active 记录隐藏', () => {
+test('迁移合并：expires 策略为「未来优先、有限 TTL 不因 NULL 而永久」', () => {
   const { dir, dbPath } = makeLegacyDb([
     { origin_key: 'group:1', expires_at: null },
     { origin_key: 'group:2', expires_at: FIXED_NOW - 1000 },
@@ -417,9 +461,70 @@ test('迁移合并：expires_at 不会保留过期值把 active 记录隐藏', (
   try {
     const rows = store.db.prepare('SELECT * FROM memory').all();
     assert.equal(rows.length, 1);
-    assert.equal(rows[0].expires_at, null, '只要有一行永不过期，合并结果就必须是 NULL');
+    assert.equal(
+      rows[0].expires_at,
+      FIXED_NOW + 100_000,
+      '存在未过期时间时取最晚的未过期时间，NULL 不能把它变成永久'
+    );
     assert.equal(store.listMemories().length, 1, '合并后的 active 记录必须可见');
+    assert.equal(
+      store.migrationReports['2026-10-23-01-memory-dedup-key'].expiresPolicies['future-max'],
+      1
+    );
   } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('迁移合并：全 NULL / 全过期 / archived 组合的 expires 策略', () => {
+  // A. 全部 NULL → 永久，策略 all-null
+  {
+    const { dir, dbPath } = makeLegacyDb([
+      { origin_key: 'group:1', expires_at: null },
+      { origin_key: 'group:2', expires_at: null },
+    ]);
+    const store = new Store({ dbPath, now: () => FIXED_NOW });
+    store.init();
+    const row = store.db.prepare('SELECT * FROM memory').get();
+    assert.equal(row.expires_at, null);
+    assert.equal(
+      store.migrationReports['2026-10-23-01-memory-dedup-key'].expiresPolicies['all-null'],
+      1
+    );
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // B. 全部已过期 → 取最晚的过期时间，策略 expired-max
+  {
+    const { dir, dbPath } = makeLegacyDb([
+      { origin_key: 'group:1', expires_at: FIXED_NOW - 5000 },
+      { origin_key: 'group:2', expires_at: FIXED_NOW - 1000 },
+    ]);
+    const store = new Store({ dbPath, now: () => FIXED_NOW });
+    store.init();
+    const row = store.db.prepare('SELECT * FROM memory').get();
+    assert.equal(row.expires_at, FIXED_NOW - 1000);
+    assert.equal(
+      store.migrationReports['2026-10-23-01-memory-dedup-key'].expiresPolicies['expired-max'],
+      1
+    );
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // C. archived + 未来过期 → 结果 active 且保留未来时间
+  {
+    const { dir, dbPath } = makeLegacyDb([
+      { origin_key: 'group:1', status: 'archived', expires_at: null },
+      { origin_key: 'group:2', status: 'active', expires_at: FIXED_NOW + 50_000 },
+    ]);
+    const store = new Store({ dbPath, now: () => FIXED_NOW });
+    store.init();
+    const row = store.db.prepare('SELECT * FROM memory').get();
+    assert.equal(row.status, 'active');
+    assert.equal(row.expires_at, FIXED_NOW + 50_000);
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -458,19 +563,31 @@ test('迁移合并：字段冲突写入审计，不静默丢弃', () => {
     assert.equal(extra.x, 1);
     assert.equal(extra.b, 2, '另一行的独有键必须保留');
 
-    // 冲突必须有审计痕迹
+    // 冲突必须有审计痕迹，但审计里不能出现原文（只留字段名 / 长度 / 指纹 / 来源 id）
     const mergeAudit = store.listAudit(50).filter((a) => a.action === 'migration-merge');
     assert.equal(mergeAudit.length, 1, '应写一条合并审计');
     const detail = JSON.parse(mergeAudit[0].detail);
-    assert.deepEqual(detail.mergedIds.length, 1);
-    assert.ok(detail.conflicts.origin_key, 'origin_key 冲突要记录');
-    assert.ok(detail.conflicts.evidence, 'evidence 冲突要记录');
-    assert.ok(detail.conflicts.extra.includes('a'), 'extra 冲突键要记录');
+    assert.equal(detail.mergedIds.length, 1);
+    assert.equal(detail.conflicts.origin_key.count, 2);
+    assert.equal(detail.conflicts.origin_key.hashes.length, 2);
+    assert.equal(detail.conflicts.origin_key.hashes[0].length, 12, '审计只存指纹，不存原文');
+    assert.equal(detail.conflicts.evidence.count, 2);
+    assert.ok(Array.isArray(detail.conflicts.evidence.lengths));
+    assert.equal(detail.conflicts.extra.keys.includes('a'), true);
+    assert.equal(detail.conflicts.extra.count, 1);
+    assert.ok(detail.expiresPolicy, '审计里要记录采用的过期策略');
+
+    // ★ 审计不得复制完整 evidence / evidenceRef / extra 值
+    assert.equal(mergeAudit[0].detail.includes('证据A'), false);
+    assert.equal(mergeAudit[0].detail.includes('证据B'), false);
+    assert.equal(mergeAudit[0].detail.includes('ref-A'), false);
+    assert.equal(mergeAudit[0].detail.includes('"a":'), false);
 
     const report = store.migrationReports['2026-10-23-01-memory-dedup-key'];
     assert.equal(report.mergedGroups, 1);
     assert.equal(report.mergedRows, 1);
     assert.equal(report.conflicts, 1);
+    assert.equal(report.expiresPolicies['all-null'], 1);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -502,7 +619,7 @@ test('迁移失败整体回滚：不留半合并状态，修复后可重跑', ()
   store.db.prepare = original;
   store.init();
   assert.equal(store.db.prepare('SELECT * FROM memory').all().length, 1);
-  assert.equal(store.db.prepare('SELECT id FROM schema_migration').all().length, 1);
+  assert.equal(store.db.prepare('SELECT id FROM schema_migration').all().length, 2);
 
   store.close();
   fs.rmSync(dir, { recursive: true, force: true });
@@ -608,6 +725,36 @@ test('migrate：重复执行计数准确（skipped / imported / actualNew）', (
   assert.equal(second.skipped, 3, '第二次全部应命中 active 而跳过');
   assert.equal(second.actualNew, 0);
   assert.equal(u.store.listMemories().length, 3, '重复执行不能翻倍');
+
+  u.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('migrate：已过期但 active 的记录会续期，而不是被跳过', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-migrate-'));
+  const u = makeU(() => FIXED_NOW);
+  const file = writeSocial(dir, { 'group:5': { pendingThoughts: [{ text: '过期念头' }] } });
+
+  migrateFromSocialV2(u, file);
+  const existing = u.store.db.prepare('SELECT * FROM memory').get();
+  // 手工把过期时间改到过去，模拟「active 但已过期」
+  u.store.db
+    .prepare('UPDATE memory SET expires_at = ? WHERE id = ?')
+    .run(FIXED_NOW - 1000, existing.id);
+
+  const second = migrateFromSocialV2(u, file);
+  assert.equal(second.skipped, 0, '过期的 active 不算已存在');
+  assert.equal(second.renewed, 1, '应交给 remember() 续期');
+  assert.equal(second.created, 0);
+  assert.equal(second.imported, 1);
+
+  const row = u.store.getMemory(existing.id);
+  assert.ok(row.expires_at > FIXED_NOW, '续期后应有新的过期时间');
+
+  // 再跑一次：现在未过期了，应跳过
+  const third = migrateFromSocialV2(u, file);
+  assert.equal(third.skipped, 1);
+  assert.equal(third.renewed, 0);
 
   u.close();
   fs.rmSync(dir, { recursive: true, force: true });

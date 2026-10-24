@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { tokenize } from '../memory/tokenize.js';
 import { defaultSensitivity } from './constants.js';
@@ -78,6 +79,14 @@ export class Store {
         id: '2026-10-23-01-memory-dedup-key',
         up: () => this._migrateMemoryDedupKey(),
       },
+      {
+        // ★ 旧迁移缺陷修复：对「已经跑过 01」的库再执行一次合并扫描。
+        //   01 的规则（任意 NULL → 永久、冲突只留第一值且不脱敏）已被 02 取代；
+        //   02 会按新规则处理仍存在的重复行，并记录 expires 策略与冲突指纹。
+        //   注意：01 阶段已经丢失的字段值无法自动恢复（见 README 升级说明）。
+        id: '2026-10-24-02-merge-hardening',
+        up: () => this.repairMemoryDedup(),
+      },
     ];
 
     const applied = new Set(
@@ -124,7 +133,14 @@ export class Store {
       groups.get(key).push(row);
     }
 
-    const summary = { groupsTotal: groups.size, mergedGroups: 0, mergedRows: 0, conflicts: 0 };
+    const summary = {
+      groupsTotal: groups.size,
+      mergedGroups: 0,
+      mergedRows: 0,
+      conflicts: 0,
+      expiresPolicies: {},
+      permanentSensitive: 0,
+    };
 
     for (const group of groups.values()) {
       if (group.length < 2) continue;
@@ -137,32 +153,64 @@ export class Store {
       let updatedAt = keep.updated_at;
       let lastUsedAt = keep.last_used_at;
 
-      // ★ expires_at 合并规则：
-      //   只要任意一行「永不过期」（NULL），合并结果就是 NULL ——
-      //   否则一个已过期的时间会把本应可见的 active 记录永久隐藏。
-      //   全部都有过期时间时取【最晚】的那个，保留尽可能长的可见窗口。
-      let expiresAt = keep.expires_at;
-
       for (const row of rest) {
         sensitivity = Math.max(sensitivity, row.sensitivity);
         if (row.status === 'active') status = 'active';
         createdAt = Math.min(createdAt, row.created_at);
         updatedAt = Math.max(updatedAt, row.updated_at);
         if (row.last_used_at != null) lastUsedAt = Math.max(lastUsedAt ?? 0, row.last_used_at);
-
-        if (expiresAt == null || row.expires_at == null) expiresAt = null;
-        else expiresAt = Math.max(Number(expiresAt), Number(row.expires_at));
       }
 
-      // ★ 非空值不能被静默丢弃：保留「保留行优先」的值，冲突值写入审计。
+      // ★ expires_at 合并策略（2026-10-24-02 起）：
+      //   1) 组内存在【未过期】的时间 → 取最晚的未过期时间（保证合并后仍然可见）；
+      //   2) 全部已过期（且存在非空值）→ 取最晚的过期时间（如实保留过期状态）；
+      //   3) 组内全是 NULL → NULL（本来就没有过期策略）。
+      //   ★ 有限 TTL 优先于「永久」：不再因为某一行是 NULL 就把整条记忆永久化，
+      //     敏感内容尤其不能靠一次合并在过期语义上「升级」为永久保留。
+      const expiryValues = [keep.expires_at, ...rest.map((row) => row.expires_at)]
+        .filter((v) => v != null)
+        .map(Number);
+      const now = this._ts();
+      let expiresAt;
+      let expiresPolicy;
+      if (expiryValues.length === 0) {
+        expiresAt = null;
+        expiresPolicy = 'all-null';
+      } else {
+        const future = expiryValues.filter((v) => v > now);
+        if (future.length > 0) {
+          expiresAt = Math.max(...future);
+          expiresPolicy = 'future-max';
+        } else {
+          expiresAt = Math.max(...expiryValues);
+          expiresPolicy = 'expired-max';
+        }
+      }
+      summary.expiresPolicies[expiresPolicy] =
+        (summary.expiresPolicies[expiresPolicy] ?? 0) + 1;
+
+      // ★ 冲突不能静默丢弃，但审计里【不允许复制原文】：
+      //   只记录字段名、值的长度、SHA-256 指纹（前 12 位）和来源 id。
+      //   足够人工定位「合并了哪几条、哪个字段不一致」，又不会把 evidence / extra
+      //   这类敏感内容再抄一份进 audit 表。
       const conflicts = {};
+      const digest = (value) =>
+        createHash('sha256').update(String(value)).digest('hex').slice(0, 12);
+
       const pickScalar = (field) => {
         const values = [keep[field], ...rest.map((row) => row[field])]
           .filter((v) => v != null && v !== '')
           .map(String);
         if (values.length === 0) return null;
         const distinct = [...new Set(values)];
-        if (distinct.length > 1) conflicts[field] = distinct;
+        if (distinct.length > 1) {
+          conflicts[field] = {
+            count: distinct.length,
+            lengths: distinct.map((v) => v.length),
+            hashes: distinct.map(digest),
+            kept: keep[field] != null ? digest(keep[field]) : null,
+          };
+        }
         return keep[field] ?? distinct[0];
       };
 
@@ -190,8 +238,8 @@ export class Store {
       for (const item of extraRows.slice(1)) {
         if (!item.obj) {
           if (item.raw != null && item.raw !== '') {
-            conflicts.extra = conflicts.extra || [];
-            if (!conflicts.extra.includes('<unparseable>')) conflicts.extra.push('<unparseable>');
+            conflicts.extra = conflicts.extra ?? { count: 0, unparseable: 0, keys: [] };
+            conflicts.extra.unparseable += 1;
           }
           continue;
         }
@@ -199,11 +247,12 @@ export class Store {
           if (!(key in mergedExtra)) {
             mergedExtra[key] = value;
           } else if (JSON.stringify(mergedExtra[key]) !== JSON.stringify(value)) {
-            conflicts.extra = conflicts.extra || [];
-            if (!conflicts.extra.includes(key)) conflicts.extra.push(key);
+            conflicts.extra = conflicts.extra ?? { count: 0, unparseable: 0, keys: [] };
+            if (!conflicts.extra.keys.includes(key)) conflicts.extra.keys.push(key);
           }
         }
       }
+      if (conflicts.extra) conflicts.extra.count = conflicts.extra.keys.length;
 
       const extraJson =
         Object.keys(mergedExtra).length > 0
@@ -245,19 +294,43 @@ export class Store {
         .prepare('INSERT INTO memory_fts(rowid, text_tokens) VALUES (?, ?)')
         .run(keep.id, tokens);
 
-      // ★ 冲突必须留痕：写在审计里（含被合并的 id 与各字段的多个取值）。
+      // ★ 冲突留痕写入审计：只含字段名、长度、指纹、来源 id 与过期策略，不含原文。
       if (Object.keys(conflicts).length > 0) {
         summary.conflicts += 1;
         this.audit({
           actor: 'system',
           action: 'migration-merge',
           target: String(keep.id),
-          detail: { mergedIds, conflicts },
+          detail: {
+            mergedIds,
+            conflicts,
+            expiresPolicy,
+            sensitivity,
+            status,
+          },
         });
       }
 
       summary.mergedGroups += 1;
       summary.mergedRows += rest.length;
+    }
+
+    // 敏感且「永久有效」的条目：不自动改数据（可能本来就无过期策略），
+    // 但登记 id 供运维复核 —— 旧迁移可能把敏感记忆误合并成永久保留。
+    const sensitive = this.db
+      .prepare(
+        "SELECT id FROM memory WHERE status = 'active' AND sensitivity >= 2 AND expires_at IS NULL LIMIT 50"
+      )
+      .all()
+      .map((row) => row.id);
+    if (sensitive.length > 0) {
+      summary.permanentSensitive = sensitive.length;
+      this.audit({
+        actor: 'system',
+        action: 'migration-audit',
+        target: null,
+        detail: { kind: 'permanent-sensitive', count: sensitive.length, ids: sensitive },
+      });
     }
 
     this.db.exec('DROP INDEX IF EXISTS uq_memory_origin_kind_text');
@@ -267,6 +340,14 @@ export class Store {
     );
 
     return summary;
+  }
+
+  /**
+   * 幂等的数据修复入口：按当前合并规则重扫重复行并重建索引。
+   * 供 `2026-10-24-02-merge-hardening` 迁移与 CLI 修复命令共用。
+   */
+  repairMemoryDedup() {
+    return this._migrateMemoryDedupKey();
   }
 
   close() {

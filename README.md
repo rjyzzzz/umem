@@ -89,19 +89,19 @@ node src/umem/server.js            # 启动 HTTP 记忆接口
 
 ```bash
 node src/umem/service.test.js              # 26 tests
-node src/umem/data-consistency.test.js     # 22 tests  事务/去重/重写/迁移合并
-node src/umem/server.test.js               # 12 tests  HTTP 边界/身份/token
-node src/umem/validation.test.js           # 18 tests  输入校验/分页/世界书 v2
+node src/umem/data-consistency.test.js     # 25 tests  事务/去重/重写/迁移合并/过期策略
+node src/umem/server.test.js               # 16 tests  HTTP 边界/身份/普通令牌范围
+node src/umem/validation.test.js           # 20 tests  输入校验/分页/世界书 v2/迁移路径
 node src/memory/index.test.js              # 12 tests
 node src/extract/extract.test.js           # 19 tests
 node src/extract/owner-time.test.js        # 14 tests  evidence 归属/时区/模糊修复
-node src/extract/llm-boundary.test.js      # 12 tests  重试分类/响应上限/开关
+node src/extract/llm-boundary.test.js      # 14 tests  重试分类/响应上限/错误脱敏
 node src/collect/collect.test.js           # 15 tests
 node src/collect/onebot-timeout.test.js    # 6 tests   超时/响应上限
 node src/collect/run-config.test.js        # 4 tests   配置不依赖固定盘符
 ```
 
-**160 项单元测试，0 失败。**
+**171 项单元测试，0 失败。**
 
 ---
 
@@ -127,13 +127,22 @@ node src/collect/run-config.test.js        # 4 tests   配置不依赖固定盘�
 |---|---|---|
 | 主令牌（`umem-token`） | 服务身份 | 可注入任意 `as`（真实说话人），等价于本机可信桥接；只给桥接进程 |
 | 管理令牌（`UMEM_ADMIN_TOKEN`，可选） | 运维身份 | 人员授权/迁移/审计；普通读写接口也可用 |
-| 普通令牌（`UMEM_CLIENT_TOKEN` + `UMEM_CLIENT_AS`，可选） | 用户身份 | 身份由服务端绑定，**不能**指定 `as`/`actor`/`source`，不能访问管理接口 |
+| 普通令牌（`UMEM_CLIENT_TOKEN` + `UMEM_CLIENT_AS`，可选） | 用户身份 | 身份由服务端绑定；只读 recall/about/自己的好感度/自己的 person；可写自己的记忆；**不能**读 persons/stats、不能写世界书/好感度开关/好感度、不能管理 |
 
-- 普通令牌冒充 owner：`GET /api/recall?as=qq:owner` → 403；POST 里带 `as`/`actor`/`source` 同样 403。
+- 普通令牌冒充 owner：`GET /api/recall?as=qq:owner` → 403；POST 里带 `as`/`actor`/`author`/`source` 同样 403。
+- 普通令牌的资源白名单见 `src/umem/CONTRACT.md` §8.2；其余接口一律 403。
+- 迁移接口只允许读取「数据库目录（或 `UMEM_MIGRATE_DIR`）内」的 `social-v2.json`，且做真实路径（realpath）检查。
 - `/health` 免鉴权，但只返回 `{ ok, version }`；统计走鉴权的 `/api/stats`。
 - token 比较用 SHA-256 定长 + `timingSafeEqual`，避免前缀时序侧信道。
 - POSIX 下若已有 token 文件权限过宽，启动会打印警告（不含 token 内容）。
 - 仍然：**不要把端口映射到公网或隧道、不要多进程共享 token 文件、不要把 token 写进日志或备份。**
+
+### 升级与数据备份
+
+- **升级前必须备份** `umem.db`、`umem.db-wal`、`umem.db-shm` —— 迁移会合并重复行，`git revert` 不能恢复数据。
+- 迁移 `2026-10-24-02-merge-hardening` 会对「已跑过旧迁移」的库再执行一次合并扫描；
+  旧迁移阶段已经丢失的字段值无法自动恢复，只能保证今后正确。
+- 需要手动重跑幂等修复时：`node src/umem/cli.js repair-dedup`（打印合并/冲突/过期策略统计）。
 
 ### 外部大模型的数据边界
 

@@ -207,43 +207,129 @@ test('普通令牌：不能通过 as 冒充 owner，身份由服务端绑定', a
   }
 });
 
-test('普通令牌：POST 不能指定 as / actor / source', async () => {
+test('普通令牌：好感度写入一律拒绝（不能改任何人，包括自己）', async () => {
   const clientAs = 'qq:200';
   const clientToken = 'client-token-for-test';
   const ctx = await setup({ clientToken, clientAs });
   try {
     const baseBody = { originKey: 'group:1', personId: 'qq:2', delta: 5 };
 
-    const asSpoof = await call(ctx.base, '/api/affinity/adjust', {
-      token: clientToken,
-      method: 'POST',
-      body: { ...baseBody, as: 'qq:1' },
-    });
-    assert.equal(asSpoof.status, 403);
+    // 伪造身份字段 → 403（路径策略先拦一层）
+    for (const extra of [{ as: 'qq:1' }, { actor: 'qq:1' }, { source: 'owner' }]) {
+      const r = await call(ctx.base, '/api/affinity/adjust', {
+        token: clientToken,
+        method: 'POST',
+        body: { ...baseBody, ...extra },
+      });
+      assert.equal(r.status, 403, `${JSON.stringify(extra)} 应被拒绝`);
+    }
 
-    const actorSpoof = await call(ctx.base, '/api/affinity/adjust', {
-      token: clientToken,
-      method: 'POST',
-      body: { ...baseBody, actor: 'qq:1' },
-    });
-    assert.equal(actorSpoof.status, 403);
-
-    const sourceSpoof = await call(ctx.base, '/api/affinity/adjust', {
-      token: clientToken,
-      method: 'POST',
-      body: { ...baseBody, source: 'owner' },
-    });
-    assert.equal(sourceSpoof.status, 403);
-    assert.match(sourceSpoof.json.error, /source/);
-
-    // 不指定任何身份字段：正常写入，actor 由服务端填绑定身份
-    const ok = await call(ctx.base, '/api/affinity/adjust', {
+    // 连「正常」好感度写入也不允许（普通令牌不是服务身份）
+    const plain = await call(ctx.base, '/api/affinity/adjust', {
       token: clientToken,
       method: 'POST',
       body: baseBody,
     });
+    assert.equal(plain.status, 403);
+    assert.match(plain.json.error, /无权访问/);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('普通令牌：不能改好感度开关、世界书、人员与统计', async () => {
+  const clientToken = 'client-token-for-test';
+  const ctx = await setup({ clientToken, clientAs: 'qq:200' });
+  try {
+    const denied = [
+      ['POST', '/api/affinity/switch', { scope: 'global', enabled: false }],
+      ['POST', '/api/worldbook/entry', { id: 'e1', title: 't', content: 'c' }],
+      ['POST', '/api/worldbook/entry/delete', { id: 'e1' }],
+      ['POST', '/api/worldbook/inject', { originKey: 'group:1', entryIds: [] }],
+      ['GET', '/api/persons', undefined],
+      ['GET', '/api/stats', undefined],
+      ['GET', '/api/affinity/list', undefined],
+      ['GET', '/api/worldbook/list', undefined],
+    ];
+    for (const [method, path, body] of denied) {
+      const r = await call(ctx.base, path, { token: clientToken, method, body });
+      assert.equal(r.status, 403, `${method} ${path} 应被拒绝，实际 ${r.status}`);
+    }
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('普通令牌：只能读自己的 person 记录', async () => {
+  const clientAs = 'qq:200';
+  const clientToken = 'client-token-for-test';
+  const ctx = await setup({ clientToken, clientAs });
+  try {
+    // recall 会按绑定身份建档
+    await call(ctx.base, '/api/recall', { token: clientToken });
+
+    const self = await call(ctx.base, `/api/person/${encodeURIComponent(clientAs)}`, {
+      token: clientToken,
+    });
+    assert.equal(self.status, 200);
+
+    const other = await call(ctx.base, '/api/person/qq:1', { token: clientToken });
+    assert.equal(other.status, 403);
+    assert.match(other.json.error, /无权访问/);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('普通令牌：伪造 memory author 被拒绝，正常写入 author 被强制为绑定身份', async () => {
+  const clientAs = 'qq:200';
+  const clientToken = 'client-token-for-test';
+  const ctx = await setup({ clientToken, clientAs });
+  try {
+    const forged = await call(ctx.base, '/api/memory', {
+      token: clientToken,
+      method: 'POST',
+      body: { text: '伪造作者', author: 'qq:1' },
+    });
+    assert.equal(forged.status, 403);
+    assert.match(forged.json.error, /author/);
+
+    const ok = await call(ctx.base, '/api/memory', {
+      token: clientToken,
+      method: 'POST',
+      body: { text: '自己的记忆' },
+    });
     assert.equal(ok.status, 200);
-    assert.equal(ok.json.affinity.value, 55);
+    assert.equal(ok.json.memory.author, clientAs, 'author 必须被钉成绑定身份');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('主令牌（服务身份）：桥接调用仍然正常（好感度 / 世界书）', async () => {
+  const ctx = await setup();
+  try {
+    const adjust = await call(ctx.base, '/api/affinity/adjust', {
+      token: ctx.token,
+      method: 'POST',
+      body: { originKey: 'group:1', personId: 'qq:2', delta: 5 },
+    });
+    assert.equal(adjust.status, 200);
+    assert.equal(adjust.json.affinity.value, 55);
+
+    const entry = await call(ctx.base, '/api/worldbook/entry', {
+      token: ctx.token,
+      method: 'POST',
+      body: { id: 'e-main', title: '设定', content: '阿露是猫' },
+    });
+    assert.equal(entry.status, 200);
+
+    const sw = await call(ctx.base, '/api/affinity/switch', {
+      token: ctx.token,
+      method: 'POST',
+      body: { scope: 'global', enabled: true },
+    });
+    assert.equal(sw.status, 200);
   } finally {
     await teardown(ctx);
   }

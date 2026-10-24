@@ -11,10 +11,11 @@ import { defaultSensitivity } from './constants.js';
  *     （archived 会重新激活，过期会续期），而不是被旧行挡住。
  *
  * 计数含义（每个字段都必须准确）：
- *   - imported    真正写入（created + reactivated + updated）的条数
+ *   - imported    真正写入（created + reactivated + renewed + updated）的条数
  *   - created     新增行数
  *   - reactivated 把 archived 行重新激活的条数
- *   - skipped     已有 active 行、跳过的条数
+ *   - renewed     把「已过期但仍 active」的行续期的条数
+ *   - skipped     已有 active **且未过期** 行、跳过的条数
  *   - actualNew   created 的别名，保留旧字段名
  *
  * @param {UnifiedMemory} svc
@@ -25,12 +26,16 @@ export function migrateFromSocialV2(svc, socialV2Path) {
   const raw = readFileSync(socialV2Path, 'utf8');
   const data = JSON.parse(raw);
 
-  // 与 remember() 的去重键一致；只看 active，确保 deleted/archived 不阻挡新数据
+  // 与 remember() 的去重键一致；★ 只有「active 且未过期」才算已存在。
+  //   已过期但仍 active 的记录必须交给 remember() 续期，否则迁移会把它当成"已导入"跳过，
+  //   过期数据永远留在库里不可见。
+  const now = typeof svc.now === 'function' ? svc.now() : Date.now();
   const existsActive = svc.store.db.prepare(
-    "SELECT 1 FROM memory WHERE kind = ? AND subject = ? AND text = ? AND status = 'active' LIMIT 1"
+    "SELECT 1 FROM memory WHERE kind = ? AND subject = ? AND text = ? AND status = 'active' " +
+      'AND (expires_at IS NULL OR expires_at > ?) LIMIT 1'
   );
 
-  const counts = { imported: 0, created: 0, reactivated: 0, skipped: 0 };
+  const counts = { imported: 0, created: 0, reactivated: 0, renewed: 0, skipped: 0 };
 
   const importOne = (input) => {
     svc.remember(input, {
@@ -38,11 +43,13 @@ export function migrateFromSocialV2(svc, socialV2Path) {
         counts.imported += 1;
         if (outcome === 'created') counts.created += 1;
         else if (outcome === 'reactivated') counts.reactivated += 1;
+        else if (outcome === 'renewed') counts.renewed += 1;
       },
     });
   };
 
-  const shouldSkip = (kind, subject, text) => Boolean(existsActive.get(kind, subject, text));
+  const shouldSkip = (kind, subject, text) =>
+    Boolean(existsActive.get(kind, subject, text, now));
 
   // 真实文件形如 { paused, conversations: { '<key>': {...} } }；
   // 测试里用的是平铺形状 { '<key>': {...} }。两种都认。
@@ -149,6 +156,7 @@ export function migrateFromSocialV2(svc, socialV2Path) {
     imported: counts.imported,
     created: counts.created,
     reactivated: counts.reactivated,
+    renewed: counts.renewed,
     skipped: counts.skipped,
     actualNew: counts.created,
   };

@@ -170,14 +170,26 @@ export function createOpenCodeLlm({
         // 只有 429 / 5xx 退避重试；4xx（含 401/403）直接失败，绝不重试。
         if (!response.ok) {
           const status = response.status;
-          const snippet = await readLimited(response, 2048).catch(() => '');
-          if ((status === 429 || status >= 500) && attempt < maxRetries) {
-            lastError = new Error(`OpenCode LLM HTTP ${status}`);
+          // ★ 只统计响应字节数作为最小诊断信息，【绝不】把供应商错误正文放进错误消息：
+          //   错误体可能回显用户 prompt / 聊天内容，一旦进入错误日志就是一次泄露。
+          const bodyBytes = await readLimited(response, 2048)
+            .then((text) => Buffer.byteLength(text, 'utf8'))
+            .catch(() => 0);
+          const retryable = status === 429 || status >= 500;
+
+          if (retryable && attempt < maxRetries) {
+            lastError = new Error(
+              `OpenCode LLM HTTP ${status}（可重试，第 ${attempt + 1} 次失败）`
+            );
             await sleep(retryDelayMs * 2 ** attempt);
             continue;
           }
-          // 错误摘要只截 200 字，且这是服务端返回的错误信息，不含请求内容
-          throw new Error(`OpenCode LLM HTTP ${status}${snippet ? `: ${snippet.slice(0, 200)}` : ''}`);
+
+          throw new Error(
+            retryable
+              ? `OpenCode LLM HTTP ${status}（已重试 ${maxRetries} 次仍失败，响应 ${bodyBytes} 字节）`
+              : `OpenCode LLM HTTP ${status}（未重试，响应 ${bodyBytes} 字节；错误正文不对外展示）`
+          );
         }
 
         // ── 响应体上限：先看 Content-Length，再累计实际字节 ──────
