@@ -530,3 +530,23 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 - **500**：真正的内部故障（磁盘、SQLite 损坏等）——**不得**被伪造成 4xx。
 
 未知字段在边界被丢弃，不会透传到存储层。
+
+### 9.1 世界书 v2 字段：写入即拒绝
+
+v1 运行时只实现：关键词匹配 / `constant` / `activationLogic` / 预算裁剪 / `sessions` 与 `blockSessions` 作用域。
+以下字段**写入时一律 400 拒绝**（检查在 `service.worldBookUpsert`，同时覆盖 HTTP、CLI 与内部调用），
+绝不「保存成功但运行时不生效」：
+
+- `recursive: true`
+- `maxRecursiveDepth > 0`
+- `exclusiveGroup` 非空
+- `allowMultipleInGroup: true`
+- `cooldownTurns > 0`
+- `scope.groups` / `scope.speakerIds` / `scope.blockGroups` 非空
+
+未来实现完整 v2 时，再移除这些拒绝，并补：递归深度、互斥组优先级、冷却记账、作用域矩阵的回归测试。
+
+### 9.2 启动自检
+
+`Store.init()` 先检查 SQLite >= 3.43 与 FTS5 `contentless_delete`（创建临时虚拟表探测后立即删除），
+再执行 schema。版本或能力不满足时抛出明确错误，而不是让 schema 以晦涩的语法错误失败。

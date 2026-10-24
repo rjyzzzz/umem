@@ -551,6 +551,10 @@ export class UnifiedMemory {
 
     const payload = { ...input, id };
 
+    // ★ v2 字段目前只建了列、没有运行时语义：写入时必须明确拒绝，
+    //   而不是「保存成功但永不生效」。这样调用方立刻能发现，库里也不会留下假配置。
+    this._assertWorldBookV2Unsupported(payload);
+
     if (payload.title !== undefined && typeof payload.title !== 'string') {
       throw httpError('title 必须是字符串', 400);
     }
@@ -593,6 +597,48 @@ export class UnifiedMemory {
       detail: { title: entry?.title ?? null, enabled: entry?.enabled ?? null },
     });
     return entry;
+  }
+
+  /**
+   * 拒绝当前版本不支持的 v2 字段（递归 / 互斥组 / 冷却 / 群与说话人作用域）。
+   *
+   * 为什么必须拒绝而不是忽略：这些字段在 schema 里存在、接口也能返回，
+   * 但 worldbook.js 的 v1 匹配器根本不读它们。静默保存 = 配置看起来生效了，
+   * 实际行为与配置无关，排查成本极高。
+   *
+   * 这个检查放在 service 层（而不是只放 HTTP 层），是为了同时覆盖
+   * HTTP、CLI 与内部调用三条路径。
+   */
+  _assertWorldBookV2Unsupported(payload) {
+    const problems = [];
+    if (payload.recursive === true) problems.push('recursive');
+    if (Number(payload.maxRecursiveDepth) > 0) problems.push('maxRecursiveDepth');
+    if (payload.exclusiveGroup != null && String(payload.exclusiveGroup).trim() !== '') {
+      problems.push('exclusiveGroup');
+    }
+    if (payload.allowMultipleInGroup === true) problems.push('allowMultipleInGroup');
+    if (Number(payload.cooldownTurns) > 0) problems.push('cooldownTurns');
+
+    let scope = payload.scope;
+    if (typeof scope === 'string') {
+      try {
+        scope = JSON.parse(scope);
+      } catch {
+        scope = null;
+      }
+    }
+    if (scope && typeof scope === 'object' && !Array.isArray(scope)) {
+      for (const key of ['groups', 'speakerIds', 'blockGroups']) {
+        if (Array.isArray(scope[key]) && scope[key].length > 0) problems.push(`scope.${key}`);
+      }
+    }
+
+    if (problems.length > 0) {
+      throw httpError(
+        `当前版本不支持世界书 v2 字段：${problems.join(', ')}（v1 仅实现关键词/常驻/预算/会话作用域）`,
+        400
+      );
+    }
   }
 
   /** 软删（enabled=0）。默认就软删，绝不真删 —— 记账与历史要留着。 */

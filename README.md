@@ -73,6 +73,8 @@ umem（统一记忆库） ← umem-client（适配层） ← 对话主程序
 
 `recursive` / `max_recursive_depth` / `exclusive_group` / `cooldown_turns` / `min_activation_score` 字段 v1 就建好了，只实现一部分。**改表比重建便宜的时机，永远是第一次建表的时候。**
 
+但 v1 不假装支持：写入非默认的 v2 字段会被明确拒绝（400 并指出字段名），不会出现「保存成功但永不生效」。
+
 ---
 
 ## 快速开始
@@ -83,16 +85,22 @@ node src/umem/cli.js --help        # 建库 / 迁移 / 人员与权限管理
 node src/umem/server.js            # 启动 HTTP 记忆接口
 ```
 
-跑测试：
+跑测试（逐个文件直跑；`node --test` 在部分沙箱会 EPERM）：
 
 ```bash
-node src/umem/service.test.js      # 26 tests
-node src/memory/index.test.js      # 12 tests
-node src/extract/extract.test.js   # 19 tests
-node src/collect/collect.test.js   # 15 tests
+node src/umem/service.test.js              # 26 tests
+node src/umem/data-consistency.test.js     # 14 tests  事务/去重/重写/迁移
+node src/umem/server.test.js               # 5 tests   HTTP 边界
+node src/umem/validation.test.js           # 14 tests  输入校验/世界书 v2 拒绝
+node src/memory/index.test.js              # 12 tests
+node src/extract/extract.test.js           # 19 tests
+node src/extract/owner-time.test.js        # 11 tests  evidence 归属/时区
+node src/collect/collect.test.js           # 15 tests
+node src/collect/onebot-timeout.test.js    # 6 tests   超时/响应上限
+node src/collect/run-config.test.js        # 4 tests   配置不依赖固定盘符
 ```
 
-**72 项单元测试，0 失败。**
+**122 项单元测试，0 失败。**
 
 ---
 
@@ -107,9 +115,38 @@ node src/collect/collect.test.js   # 15 tests
 
 ---
 
+## 部署
+
+### 信任边界
+
+服务只监听 `127.0.0.1`，唯一信任根是 `Authorization: Bearer <token>`（首次启动生成，写 `0600`）。
+token 等价于「本机可信桥接进程」的身份 —— 拿到它就能以任意 `as` 读取、以任意 `source` 记账。
+所以：**不要把端口映射到公网或隧道、不要多进程共享 token 文件、不要把 token 写进日志或备份。**
+
+- `/health` 免鉴权，但只返回 `{ ok, version }`；统计走鉴权的 `/api/stats`。
+- token 比较用 SHA-256 定长 + `timingSafeEqual`，避免前缀时序侧信道。
+- 要扩大暴露面前，先做能力拆分（只读 / 写入 / 管理三类 token）与独立管理密钥。
+
+### 运行前提自检
+
+`Store.init()` 先检查 SQLite 版本（>= 3.43）与 FTS5 `contentless_delete` 能力（临时虚拟表探测后即删），
+再执行 schema；不满足时抛出「缺什么、要多少版本」的明确错误，而不是等到运行期才崩。
+
+### 外部大模型数据边界
+
+`src/extract/llm.js` 会把候选聊天窗口发送到外部模型服务（默认 OpenCode Go）。
+部署前需明确三件事：发送范围（只发候选窗口，不发整库）、密钥权限、供应商的数据保留策略。
+
+### 单机单库
+
+WAL + 单进程写入，**不支持多副本部署**。多节点需要重新设计写入锁、迁移与审计一致性。
+
+---
+
 ## 已知边界
 
-- **世界书 v2 字段只实现了 v1 语义**，递归触发、互斥组、冷却回合尚未接线。
+- **世界书 v2 字段尚未实现**：递归触发、互斥组、冷却回合、群与说话人作用域在写入时会被明确拒绝（400），
+  不会静默保存后不生效。实现它们需要单独排期与回归测试。
 - **印象聚类是启发式**（分词重合度 + 维度一致），不是向量聚类。够用，但不是最优。
 - **`extract` 需要外部大模型**，本仓库不含模型调用凭据。
 - **单机单库**，没有做多节点同步。

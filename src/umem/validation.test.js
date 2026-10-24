@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer, mapError } from './server.js';
+import { UnifiedMemory } from './service.js';
 import { LIMITS } from './validate.js';
 
 const tests = [];
@@ -215,6 +216,88 @@ test('唯一约束冲突映射成 409，其余 SQLite 异常仍是 500', () => {
 
   const other = mapError(new Error('database disk image is malformed'));
   assert.equal(other.status, 500);
+});
+
+test('世界书 v2 字段（recursive / 冷却 / 互斥组）在 HTTP 边界被明确拒绝', async () => {
+  const ctx = await setup();
+  try {
+    const cases = [
+      { recursive: true },
+      { cooldownTurns: 3 },
+      { exclusiveGroup: 'g1' },
+      { allowMultipleInGroup: true },
+      { maxRecursiveDepth: 2 },
+      { scope: { groups: ['1'] } },
+      { scope: { speakerIds: ['qq:1'] } },
+    ];
+    for (const extra of cases) {
+      const r = await call(ctx.base, '/api/worldbook/entry', {
+        token: ctx.token,
+        method: 'POST',
+        body: { id: 'e1', title: '标题', content: '内容', ...extra },
+      });
+      assert.equal(r.status, 400, `${JSON.stringify(extra)} 应被拒绝`);
+      assert.match(r.json.error, /不支持/);
+    }
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('世界书：合法的 v1 条目（含 sessions 作用域）可以保存', async () => {
+  const ctx = await setup();
+  try {
+    const r = await call(ctx.base, '/api/worldbook/entry', {
+      token: ctx.token,
+      method: 'POST',
+      body: {
+        id: 'e-ok',
+        title: '设定',
+        content: '阿露是猫',
+        primaryKeywords: ['猫', '阿露'],
+        constant: false,
+        scope: { sessions: ['group:1'] },
+        priority: 5,
+      },
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.entry.id, 'e-ok');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('v2 拒绝发生在 service 层：CLI / 内部调用同样被挡（不只 HTTP）', () => {
+  const u = new UnifiedMemory({ dbPath: ':memory:' });
+  u.init();
+  try {
+    assert.throws(
+      () => u.worldBookUpsert({ id: 'x', title: 't', content: 'c', cooldownTurns: 5 }),
+      /不支持世界书 v2 字段.*cooldownTurns/
+    );
+    assert.throws(
+      () => u.worldBookUpsert({ id: 'y', title: 't', content: 'c', scope: { blockGroups: ['1'] } }),
+      /scope\.blockGroups/
+    );
+  } finally {
+    u.close();
+  }
+});
+
+test('SQLite 能力自检：临时探测表不残留', () => {
+  const u = new UnifiedMemory({ dbPath: ':memory:' });
+  u.init();
+  try {
+    const row = u.store.db
+      .prepare("SELECT name FROM temp.sqlite_master WHERE name = '__umem_cap_probe'")
+      .get();
+    assert.equal(row, undefined, '探测用虚拟表必须被清理');
+    const v = u.store.db.prepare('SELECT sqlite_version() AS v').get().v;
+    const [major, minor] = String(v).split('.').map(Number);
+    assert.ok(major > 3 || (major === 3 && minor >= 43), `SQLite ${v} 应 >= 3.43`);
+  } finally {
+    u.close();
+  }
 });
 
 // ── runner ──────────────────────────────────────────────────────

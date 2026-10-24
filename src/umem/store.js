@@ -26,11 +26,43 @@ export class Store {
   }
 
   init() {
+    // ★ 先做能力自检，再执行 schema：
+    //   schema 里的 FTS5 contentless_delete 在旧 SQLite 上会以晦涩的语法错误失败，
+    //   这里提前给出「缺什么、要多少版本」的明确错误。
+    this._checkSqliteCapabilities();
     const schemaUrl = new URL('./schema.sql', import.meta.url);
     const sql = readFileSync(schemaUrl, 'utf8');
     this.db.exec(sql);
     this._runMigrations();
     return this;
+  }
+
+  /**
+   * SQLite 能力自检：FTS5 + contentless_delete（>= 3.43）。
+   * 只用临时虚拟表探测，不触碰任何业务数据。
+   */
+  _checkSqliteCapabilities() {
+    const row = this.db.prepare('SELECT sqlite_version() AS v').get();
+    const version = String(row?.v ?? '');
+    const [major, minor] = version.split('.').map(Number);
+    if (
+      !Number.isFinite(major) ||
+      !Number.isFinite(minor) ||
+      major < 3 ||
+      (major === 3 && minor < 43)
+    ) {
+      throw new Error(
+        `SQLite ${version} 版本过低：需要 >= 3.43（FTS5 contentless_delete 才能真删索引）`
+      );
+    }
+    try {
+      this.db.exec(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.__umem_cap_probe USING fts5(x, content='', contentless_delete=1)"
+      );
+      this.db.exec('DROP TABLE IF EXISTS temp.__umem_cap_probe');
+    } catch (err) {
+      throw new Error(`SQLite 缺少 FTS5 contentless_delete 支持：${err?.message ?? err}`);
+    }
   }
 
   /**
