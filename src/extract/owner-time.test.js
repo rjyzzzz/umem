@@ -184,3 +184,68 @@ describe('evidence 归属：唯一命中与时间', () => {
     assert.equal(parseTimeHint(m.time), TS);
   });
 });
+
+describe('evidence 模糊修复：生产路径必须安全失败', () => {
+  const LONG_RAW_TEXT = '他这人做事特别认真细致从不马虎';
+
+  it('模糊修复（相似度≥0.8）不自动落库，进 needsConfirmation', async () => {
+    const messages = [
+      msg({ index: 0, speaker: '张三', text: LONG_RAW_TEXT, ts: TS, messageId: 'm-fuzzy' }),
+    ];
+    const store = makeFakeStore();
+    const res = await extractImpressions(messages, {
+      llm: createStubLlm(
+        JSON.stringify({ impressions: [impression('他这人做事特别认真细致从不马糊')] })
+      ),
+      targetName: '大肥鱼',
+      store,
+      sourcePeer: 'group:1',
+    });
+
+    assert.equal(store.captured.length, 0, '模糊修复绝不能自动落库');
+    assert.equal(res.accepted, 0);
+    assert.equal(res.needsConfirmation.length, 1);
+    assert.equal(res.needsConfirmation[0].reason, 'fuzzy-evidence');
+    assert.ok(res.needsConfirmation[0].score >= 0.8);
+    assert.equal(res.rejected.length, 0, '不是「证据无效」，而是「待人工确认」');
+  });
+
+  it('空白归一化修复（非模糊）仍可直接落库', async () => {
+    const messages = [
+      msg({ index: 0, speaker: '张三', text: '他这人做事认真', ts: TS, messageId: 'm-ws' }),
+    ];
+    const store = makeFakeStore();
+    const res = await extractImpressions(messages, {
+      llm: createStubLlm(JSON.stringify({ impressions: [impression('他这人 做事认真')] })),
+      targetName: '大肥鱼',
+      store,
+      sourcePeer: 'group:1',
+    });
+
+    assert.equal(res.needsConfirmation.length, 0);
+    assert.equal(res.accepted, 1);
+    assert.equal(res.repaired, 1, '空白修复要计入 repaired');
+    assert.equal(store.captured.length, 1);
+    assert.equal(store.captured[0].evidence, '他这人做事认真', '入库的是原文真实切片');
+  });
+
+  it('模糊修复 + 重复片段：仍然安全失败（不落库、不误归属）', async () => {
+    const messages = [
+      msg({ index: 0, speaker: '张三', text: LONG_RAW_TEXT, ts: TS, messageId: 'm-1' }),
+      msg({ index: 1, speaker: '李四', text: LONG_RAW_TEXT, ts: TS, messageId: 'm-2' }),
+    ];
+    const store = makeFakeStore();
+    const res = await extractImpressions(messages, {
+      llm: createStubLlm(
+        JSON.stringify({ impressions: [impression('他这人做事特别认真细致从不马糊')] })
+      ),
+      targetName: '大肥鱼',
+      store,
+      sourcePeer: 'group:1',
+    });
+
+    assert.equal(store.captured.length, 0);
+    assert.equal(res.needsConfirmation.length, 1);
+    assert.equal(res.needsConfirmation[0].reason, 'fuzzy-evidence');
+  });
+});

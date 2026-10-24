@@ -83,10 +83,13 @@ export class Store {
     const applied = new Set(
       this.db.prepare('SELECT id FROM schema_migration').all().map((row) => row.id)
     );
+    // 迁移结果（合并组数 / 冲突数）留档，供测试与运维核对。
+    this.migrationReports = this.migrationReports ?? {};
     for (const migration of migrations) {
       if (applied.has(migration.id)) continue;
       this._tx(() => {
-        migration.up();
+        const report = migration.up();
+        this.migrationReports[migration.id] = report ?? null;
         this.db
           .prepare('INSERT INTO schema_migration (id, applied_at) VALUES (?, ?)')
           .run(migration.id, this._ts());
@@ -121,26 +124,91 @@ export class Store {
       groups.get(key).push(row);
     }
 
+    const summary = { groupsTotal: groups.size, mergedGroups: 0, mergedRows: 0, conflicts: 0 };
+
     for (const group of groups.values()) {
       if (group.length < 2) continue;
       const [keep, ...rest] = group;
+      const mergedIds = rest.map((row) => row.id);
 
       let sensitivity = keep.sensitivity;
       let status = keep.status;
       let createdAt = keep.created_at;
       let updatedAt = keep.updated_at;
-      let expiresAt = keep.expires_at;
       let lastUsedAt = keep.last_used_at;
+
+      // ★ expires_at 合并规则：
+      //   只要任意一行「永不过期」（NULL），合并结果就是 NULL ——
+      //   否则一个已过期的时间会把本应可见的 active 记录永久隐藏。
+      //   全部都有过期时间时取【最晚】的那个，保留尽可能长的可见窗口。
+      let expiresAt = keep.expires_at;
+
       for (const row of rest) {
         sensitivity = Math.max(sensitivity, row.sensitivity);
         if (row.status === 'active') status = 'active';
         createdAt = Math.min(createdAt, row.created_at);
         updatedAt = Math.max(updatedAt, row.updated_at);
-        if (expiresAt == null) expiresAt = row.expires_at;
-        if (lastUsedAt == null) lastUsedAt = row.last_used_at;
+        if (row.last_used_at != null) lastUsedAt = Math.max(lastUsedAt ?? 0, row.last_used_at);
+
+        if (expiresAt == null || row.expires_at == null) expiresAt = null;
+        else expiresAt = Math.max(Number(expiresAt), Number(row.expires_at));
       }
 
-      const pick = (col) => keep[col] ?? rest.find((row) => row[col] != null)?.[col] ?? null;
+      // ★ 非空值不能被静默丢弃：保留「保留行优先」的值，冲突值写入审计。
+      const conflicts = {};
+      const pickScalar = (field) => {
+        const values = [keep[field], ...rest.map((row) => row[field])]
+          .filter((v) => v != null && v !== '')
+          .map(String);
+        if (values.length === 0) return null;
+        const distinct = [...new Set(values)];
+        if (distinct.length > 1) conflicts[field] = distinct;
+        return keep[field] ?? distinct[0];
+      };
+
+      const originKey = pickScalar('origin_key');
+      const originKind = pickScalar('origin_kind');
+      const evidence = pickScalar('evidence');
+      const evidenceRef = pickScalar('evidence_ref');
+
+      // extra：浅合并（保留行优先），冲突键记入 conflicts.extra
+      const parseExtra = (raw) => {
+        if (raw == null || raw === '') return null;
+        try {
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const extraRows = [keep, ...rest].map((row) => ({
+        raw: row.extra,
+        obj: parseExtra(row.extra),
+      }));
+      const mergedExtra = { ...(extraRows[0].obj ?? {}) };
+      for (const item of extraRows.slice(1)) {
+        if (!item.obj) {
+          if (item.raw != null && item.raw !== '') {
+            conflicts.extra = conflicts.extra || [];
+            if (!conflicts.extra.includes('<unparseable>')) conflicts.extra.push('<unparseable>');
+          }
+          continue;
+        }
+        for (const [key, value] of Object.entries(item.obj)) {
+          if (!(key in mergedExtra)) {
+            mergedExtra[key] = value;
+          } else if (JSON.stringify(mergedExtra[key]) !== JSON.stringify(value)) {
+            conflicts.extra = conflicts.extra || [];
+            if (!conflicts.extra.includes(key)) conflicts.extra.push(key);
+          }
+        }
+      }
+
+      const extraJson =
+        Object.keys(mergedExtra).length > 0
+          ? JSON.stringify(mergedExtra)
+          : (keep.extra ?? rest.find((row) => row.extra != null)?.extra ?? null);
 
       this.db
         .prepare(
@@ -157,11 +225,11 @@ export class Store {
           updatedAt,
           expiresAt,
           lastUsedAt,
-          pick('origin_key'),
-          pick('origin_kind'),
-          pick('evidence'),
-          pick('evidence_ref'),
-          pick('extra'),
+          originKey,
+          originKind,
+          evidence,
+          evidenceRef,
+          extraJson,
           keep.id
         );
 
@@ -176,6 +244,20 @@ export class Store {
       this.db
         .prepare('INSERT INTO memory_fts(rowid, text_tokens) VALUES (?, ?)')
         .run(keep.id, tokens);
+
+      // ★ 冲突必须留痕：写在审计里（含被合并的 id 与各字段的多个取值）。
+      if (Object.keys(conflicts).length > 0) {
+        summary.conflicts += 1;
+        this.audit({
+          actor: 'system',
+          action: 'migration-merge',
+          target: String(keep.id),
+          detail: { mergedIds, conflicts },
+        });
+      }
+
+      summary.mergedGroups += 1;
+      summary.mergedRows += rest.length;
     }
 
     this.db.exec('DROP INDEX IF EXISTS uq_memory_origin_kind_text');
@@ -183,6 +265,8 @@ export class Store {
       `CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_kind_subject_text
          ON memory(kind, subject, text) WHERE status <> 'deleted'`
     );
+
+    return summary;
   }
 
   close() {
@@ -253,19 +337,24 @@ export class Store {
     return rows;
   }
 
-  remember({
-    kind,
-    subject,
-    author,
-    text,
-    sensitivity,
-    originKey,
-    originKind,
-    evidence,
-    evidenceRef,
-    extra,
-    expiresAt,
-  }) {
+  remember(input = {}, { onOutcome } = {}) {
+    const {
+      kind,
+      subject,
+      author,
+      text,
+      sensitivity,
+      originKey,
+      originKind,
+      evidence,
+      evidenceRef,
+      extra,
+      expiresAt,
+    } = input ?? {};
+    // ★ 必须区分「没传 expiresAt」与「显式传 null」：
+    //   前者沿用已有过期时间 / 按 kind 的默认 TTL；后者是调用方要求清除过期时间。
+    //   解构本身会丢掉这个区别，所以只能看原始对象上有没有这个键。
+    const hasExpiresAt = Object.prototype.hasOwnProperty.call(input ?? {}, 'expiresAt');
     const ts = this._ts();
     const s =
       typeof sensitivity === 'number'
@@ -338,8 +427,9 @@ export class Store {
           existing.expires_at != null && Number(existing.expires_at) <= ts;
 
         let nextExpiresAt;
-        if (expiresAt != null) {
-          nextExpiresAt = toTimestamp(expiresAt);
+        if (hasExpiresAt) {
+          // ★ 显式给值才算数：null = 明确清除过期时间；数字/日期 = 重新设定
+          nextExpiresAt = expiresAt == null ? null : toTimestamp(expiresAt);
         } else if (existing.expires_at == null) {
           nextExpiresAt = null;
         } else if (wasExpired) {
@@ -380,8 +470,11 @@ export class Store {
             updated: true,
             reactivated: wasArchived,
             renewed: wasExpired && nextExpiresAt != null,
+            expiresCleared: hasExpiresAt && expiresAt == null,
           },
         });
+
+        onOutcome?.(wasArchived ? 'reactivated' : wasExpired ? 'renewed' : 'updated');
 
         return this.getMemory(existing.id);
       }
@@ -407,8 +500,11 @@ export class Store {
         'active',
         ts,
         ts,
-        // 显式给的过期时间优先；没给就按 kind 的默认 TTL（见上面的 DEFAULT_TTL_MS 注释）
-        expiresAt != null ? toTimestamp(expiresAt) : (ttlDefault ? ts + ttlDefault : null)
+        // 显式给值才覆盖：null = 不设过期；未提供 = 按 kind 的默认 TTL
+        // （见上面的 DEFAULT_TTL_MS 注释）
+        hasExpiresAt
+          ? (expiresAt == null ? null : toTimestamp(expiresAt))
+          : (ttlDefault ? ts + ttlDefault : null)
       );
 
       const idRow = this.db.prepare('SELECT last_insert_rowid() AS id').get();
@@ -425,6 +521,8 @@ export class Store {
         target: String(id),
         detail: { kind: kindValue, updated: false },
       });
+
+      onOutcome?.('created');
 
       return this.getMemory(id);
     });

@@ -12,12 +12,20 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-async function setup({ preToken, adminToken } = {}) {
+async function setup({ preToken, adminToken, clientToken, clientAs } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-srv-'));
   const dbPath = path.join(dir, 'umem.db');
   const tokenPath = path.join(dir, 'umem-token');
   if (preToken !== undefined) fs.writeFileSync(tokenPath, preToken);
-  const srv = startServer({ port: 0, dbPath, tokenPath, now: () => Date.now(), adminToken });
+  const srv = startServer({
+    port: 0,
+    dbPath,
+    tokenPath,
+    now: () => Date.now(),
+    adminToken,
+    clientToken,
+    clientAs,
+  });
   await srv.ready;
   const token = fs.readFileSync(tokenPath, 'utf8').trim();
   return { dir, srv, token, base: `http://127.0.0.1:${srv.port}` };
@@ -157,6 +165,121 @@ test('未配置管理令牌时保持单信任域（主令牌可授权，向后�
     assert.equal(r.status, 200);
   } finally {
     await teardown(ctx);
+  }
+});
+
+// ── 身份边界：普通令牌不得冒充他人 ──────────────────────────────
+
+test('普通令牌：不能通过 as 冒充 owner，身份由服务端绑定', async () => {
+  const clientAs = 'qq:200';
+  const clientToken = 'client-token-for-test';
+  const ctx = await setup({ clientToken, clientAs });
+  try {
+    // owner 建档
+    await call(ctx.base, '/api/person', {
+      token: ctx.token,
+      method: 'POST',
+      body: { personId: 'qq:1', role: 'owner', accessLevel: 3 },
+    });
+
+    // 不指定 as：服务端钉成绑定身份
+    const own = await call(ctx.base, '/api/recall', { token: clientToken });
+    assert.equal(own.status, 200);
+    assert.equal(own.json.as, clientAs);
+
+    // 指定成绑定身份：允许
+    const pinned = await call(ctx.base, `/api/recall?as=${encodeURIComponent(clientAs)}`, {
+      token: clientToken,
+    });
+    assert.equal(pinned.status, 200);
+
+    // 冒充 owner：403
+    const spoof = await call(ctx.base, '/api/recall?as=qq:1', { token: clientToken });
+    assert.equal(spoof.status, 403);
+    assert.match(spoof.json.error, /as/);
+
+    // 主令牌（服务身份）仍可注入任意 as —— 桥接兼容
+    const bridge = await call(ctx.base, '/api/recall?as=qq:1', { token: ctx.token });
+    assert.equal(bridge.status, 200);
+    assert.equal(bridge.json.as, 'qq:1');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('普通令牌：POST 不能指定 as / actor / source', async () => {
+  const clientAs = 'qq:200';
+  const clientToken = 'client-token-for-test';
+  const ctx = await setup({ clientToken, clientAs });
+  try {
+    const baseBody = { originKey: 'group:1', personId: 'qq:2', delta: 5 };
+
+    const asSpoof = await call(ctx.base, '/api/affinity/adjust', {
+      token: clientToken,
+      method: 'POST',
+      body: { ...baseBody, as: 'qq:1' },
+    });
+    assert.equal(asSpoof.status, 403);
+
+    const actorSpoof = await call(ctx.base, '/api/affinity/adjust', {
+      token: clientToken,
+      method: 'POST',
+      body: { ...baseBody, actor: 'qq:1' },
+    });
+    assert.equal(actorSpoof.status, 403);
+
+    const sourceSpoof = await call(ctx.base, '/api/affinity/adjust', {
+      token: clientToken,
+      method: 'POST',
+      body: { ...baseBody, source: 'owner' },
+    });
+    assert.equal(sourceSpoof.status, 403);
+    assert.match(sourceSpoof.json.error, /source/);
+
+    // 不指定任何身份字段：正常写入，actor 由服务端填绑定身份
+    const ok = await call(ctx.base, '/api/affinity/adjust', {
+      token: clientToken,
+      method: 'POST',
+      body: baseBody,
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.affinity.value, 55);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('普通令牌不能访问管理接口（即使未配置管理令牌）', async () => {
+  const clientToken = 'client-token-for-test';
+  const ctx = await setup({ clientToken, clientAs: 'qq:200' });
+  try {
+    const r = await call(ctx.base, '/api/person/grant', {
+      token: clientToken,
+      method: 'POST',
+      body: { personId: 'qq:9', accessLevel: 3 },
+    });
+    assert.equal(r.status, 403);
+    assert.match(r.json.error, /管理接口/);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('配置普通令牌但缺绑定身份时启动即失败', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-srv-bad-'));
+  try {
+    assert.throws(
+      () =>
+        startServer({
+          port: 0,
+          dbPath: path.join(dir, 'db.sqlite'),
+          tokenPath: path.join(dir, 'token'),
+          clientToken: 'only-token',
+        }),
+      /UMEM_CLIENT_AS/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

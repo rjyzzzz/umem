@@ -14,6 +14,8 @@ import {
   validateMemoryInput,
   validatePersonInput,
   validateString,
+  validateStringArray,
+  validateObject,
   validateWorldBookInput,
 } from './validate.js';
 
@@ -86,7 +88,7 @@ const MAX_BODY_BYTES = 1 << 20; // 1 MiB
 const MAX_MEMORY_TEXT = 64 * 1024; // 单条记忆正文上限
 
 // 读取 POST JSON body
-async function readBody(req) {
+async function readRawBody(req) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -106,25 +108,35 @@ async function readBody(req) {
 // 根据错误信息映射 HTTP 状态码
 export function mapError(err) {
   const msg = err?.message || String(err);
-  // ★ 优先采纳抛出方【声明的 status】。
-  //   原来只按消息文本正则猜状态码，导致 service 抛的 400（输入校验）、
-  //   readBody 抛的 413（请求体过大）全都落进兜底的 500 —— 冒烟测试抓到的。
+  // ★ 优先采纳抛出方【声明的 status】：service 的 httpError / ValidationError / readBody 的 413
+  //   都自带 status，这是最可靠的依据。
   const declared = Number(err?.status);
   if (Number.isFinite(declared) && declared >= 400 && declared < 600) {
     return { status: declared, message: msg };
+  }
+  if (err?.name === 'ValidationError') {
+    return { status: 400, message: msg };
   }
   // ★ 唯一约束冲突是客户端可纠正的（重复写入/并发），映射 409 而不是 500。
   //   注意：只认这一种，其余 SQLite 异常仍是 500 —— 真正的内部故障不该被伪装成 4xx。
   if (/UNIQUE constraint failed/i.test(msg)) {
     return { status: 409, message: '记录已存在（唯一约束冲突）' };
   }
-  if (/权限|permission|unauthorized|cannot/i.test(msg)) return { status: 403, message: msg };
-  if (/not found|不存在|找不到|未找到/i.test(msg)) return { status: 404, message: msg };
-  if (/missing|缺少|invalid|无效|无效/i.test(msg)) return { status: 400, message: msg };
-  return { status: 500, message: msg };
+  // ★ 只有【明确的权限错误】才 403。
+  //   旧实现对 /权限|permission|unauthorized|cannot/ 一律 403，
+  //   于是 `cannot open database` / `cannot start a transaction` 这类内部故障
+  //   会被伪装成「权限不足」，既误导排查也掩盖了真实故障。
+  if (/^(权限不足|禁止访问|没有权限)/.test(msg)) {
+    return { status: 403, message: msg };
+  }
+  if (/^(未找到|不存在)/.test(msg)) {
+    return { status: 404, message: msg };
+  }
+  // 其余全部按内部错误处理：不回显底层 SQL/路径细节，只记日志。
+  return { status: 500, message: '内部错误' };
 }
 
-export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adminToken } = {}) {
+export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adminToken, clientToken, clientAs } = {}) {
   const token = loadOrCreateToken(tokenPath);
   // ★ 可选的管理令牌（UMEM_ADMIN_TOKEN）。
   //   配置后：管理类接口（人员授权 / 社交库迁移 / 审计）必须用管理令牌；
@@ -133,6 +145,24 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
     (typeof adminToken === 'string' && adminToken.trim()) ||
     (typeof process.env.UMEM_ADMIN_TOKEN === 'string' && process.env.UMEM_ADMIN_TOKEN.trim()) ||
     null;
+
+  // ★ 可选的【普通调用方令牌】（UMEM_CLIENT_TOKEN + UMEM_CLIENT_AS）。
+  //   语义：这类调用方是「用户身份」，不允许通过 as/actor/source 指定自己的身份。
+  //   服务端把身份固定成 UMEM_CLIENT_AS（按库里该人的权限裁剪可见性），
+  //   于是「拿着普通令牌冒充 owner」直接 403。
+  //   主令牌 = 服务身份（本机可信桥接），保留注入真实说话人的能力。
+  const resolvedClientToken =
+    (typeof clientToken === 'string' && clientToken.trim()) ||
+    (typeof process.env.UMEM_CLIENT_TOKEN === 'string' && process.env.UMEM_CLIENT_TOKEN.trim()) ||
+    null;
+  const resolvedClientAs =
+    (typeof clientAs === 'string' && clientAs.trim()) ||
+    (typeof process.env.UMEM_CLIENT_AS === 'string' && process.env.UMEM_CLIENT_AS.trim()) ||
+    null;
+  if (resolvedClientToken && !resolvedClientAs) {
+    throw new Error('配置了 UMEM_CLIENT_TOKEN 时必须同时配置 UMEM_CLIENT_AS（普通令牌绑定的身份）');
+  }
+
   // 只读+管理：这些接口只给运维/CLI 用，AI 的对话链路不需要。
   const ADMIN_PATHS = new Set(['/api/person', '/api/person/grant', '/api/migrate/socialv2', '/api/audit']);
   const svc = new UnifiedMemory({ dbPath, now, affinity });
@@ -165,12 +195,50 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const isMainToken = tokenMatches(provided, token);
       const isAdminToken = resolvedAdminToken ? tokenMatches(provided, resolvedAdminToken) : false;
-      if (!isMainToken && !isAdminToken) {
+      const isClientToken = resolvedClientToken ? tokenMatches(provided, resolvedClientToken) : false;
+      if (!isMainToken && !isAdminToken && !isClientToken) {
         return sendJson(res, 403, { ok: false, error: '鉴权失败' });
       }
-      if (resolvedAdminToken && ADMIN_PATHS.has(path) && !isAdminToken) {
-        return sendJson(res, 403, { ok: false, error: '该接口需要管理令牌（UMEM_ADMIN_TOKEN）' });
+      // 管理接口：普通令牌永远不可用；配置了管理令牌时，主令牌也不可用。
+      if (ADMIN_PATHS.has(path)) {
+        if (isClientToken) {
+          return sendJson(res, 403, { ok: false, error: '管理接口不允许普通调用方访问' });
+        }
+        if (resolvedAdminToken && !isAdminToken) {
+          return sendJson(res, 403, { ok: false, error: '该接口需要管理令牌（UMEM_ADMIN_TOKEN）' });
+        }
       }
+
+      // ★ 普通令牌 = 用户身份：不允许指定 as / actor / source，由服务端钉死。
+      const forbid = (message) => {
+        const error = new Error(message);
+        error.status = 403;
+        throw error;
+      };
+
+      if (isClientToken) {
+        const claimedAs = url.searchParams.get('as');
+        if (claimedAs !== null && claimedAs !== resolvedClientAs) {
+          return sendJson(res, 403, { ok: false, error: '普通令牌不能指定 as（身份由服务端绑定）' });
+        }
+        url.searchParams.set('as', resolvedClientAs);
+      }
+
+      /** 读 body 并按令牌类别收口身份字段（普通令牌的身份不可由调用方决定）。 */
+      const readScopedBody = async () => {
+        const body = await readRawBody(req);
+        if (!isClientToken) return body;
+        if (body.as !== undefined && String(body.as) !== resolvedClientAs) {
+          forbid('普通令牌不能指定 as（身份由服务端绑定）');
+        }
+        if (body.actor !== undefined && String(body.actor) !== resolvedClientAs) {
+          forbid('普通令牌不能指定 actor（身份由服务端绑定）');
+        }
+        if (body.source !== undefined && body.source !== 'ai') {
+          forbid('普通令牌不能指定 source（只能是 ai）');
+        }
+        return { ...body, as: resolvedClientAs, actor: resolvedClientAs };
+      };
 
       if (req.method === 'GET' && path === '/api/persons') {
         return sendJson(res, 200, { ok: true, persons: svc.listPersons() });
@@ -184,13 +252,13 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       }
 
       if (req.method === 'POST' && path === '/api/person') {
-        const input = validatePersonInput(await readBody(req));
+        const input = validatePersonInput(await readScopedBody());
         const person = svc.upsertPerson(input);
         return sendJson(res, 200, { ok: true, person });
       }
 
       if (req.method === 'POST' && path === '/api/person/grant') {
-        const input = validateGrantInput(await readBody(req));
+        const input = validateGrantInput(await readScopedBody());
         const person = svc.grant(input.personId, input.accessLevel, input.note);
         return sendJson(res, 200, { ok: true, person });
       }
@@ -198,7 +266,7 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       if (req.method === 'POST' && path === '/api/memory') {
         // ★ 集中在边界校验：类型、长度、枚举、JSON 大小全部在这里挡掉。
         //   校验失败不产生任何写入（本层是纯函数，没碰数据库）。
-        const input = validateMemoryInput(await readBody(req));
+        const input = validateMemoryInput(await readScopedBody());
         const memory = svc.remember(input);
         return sendJson(res, 200, { ok: true, memory });
       }
@@ -234,7 +302,7 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       }
 
       if (req.method === 'POST' && path === '/api/forget') {
-        const body = await readBody(req);
+        const body = await readScopedBody();
         const id = validateInt('id', body.id, { required: true, min: 1 });
         const as = validateIdentity('as', body.as, { required: true });
         svc.forget(id, { as });
@@ -242,7 +310,7 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       }
 
       if (req.method === 'POST' && path === '/api/migrate/socialv2') {
-        const body = await readBody(req);
+        const body = await readScopedBody();
         if (!body.path) return sendJson(res, 400, { ok: false, error: '缺少 path' });
         // ★ 原来直接用 body.path —— 持有 token 就能让它读任意路径文件。
         //   只接受指向 social-v2.json 的路径，挡住目录遍历 / 任意文件读取。
@@ -259,7 +327,7 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       }
 
       if (req.method === 'GET' && path === '/api/audit') {
-        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 50;
+        const limit = validateLimit(url.searchParams.get('limit')) ?? 50;
         return sendJson(res, 200, { ok: true, audit: svc.audit(limit) });
       }
 
@@ -294,7 +362,7 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       }
 
       if (req.method === 'POST' && path === '/api/affinity/adjust') {
-        const body = await readBody(req);
+        const body = await readScopedBody();
         if (!body.originKey) return sendJson(res, 400, { ok: false, error: '缺少 originKey' });
         if (!body.personId) return sendJson(res, 400, { ok: false, error: '缺少 personId' });
 
@@ -346,9 +414,11 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       }
 
       if (req.method === 'GET' && path === '/api/affinity/history') {
-        const originKey = url.searchParams.get('originKey') || undefined;
-        const personId = url.searchParams.get('personId') || undefined;
-        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 50;
+        const originKey = validateString('originKey', url.searchParams.get('originKey') || undefined, {
+          max: LIMITS.ORIGIN_KEY,
+        });
+        const personId = validateIdentity('personId', url.searchParams.get('personId') || undefined);
+        const limit = validateLimit(url.searchParams.get('limit')) ?? 50;
         return sendJson(res, 200, {
           ok: true,
           items: svc.affinityHistory({ originKey, personId, limit }),
@@ -360,7 +430,7 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       }
 
       if (req.method === 'POST' && path === '/api/affinity/switch') {
-        const body = await readBody(req);
+        const body = await readScopedBody();
         const result = svc.affinitySetSwitch({
           scope: validateString('scope', body.scope, { required: true, max: LIMITS.ORIGIN_KEY }),
           enabled: validateBool('enabled', body.enabled, { required: true }),
@@ -375,55 +445,68 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
 
       if (req.method === 'GET' && path === '/api/worldbook/list') {
         const items = svc.worldBookList({
-          bookId: url.searchParams.get('bookId') || undefined,
-          q: url.searchParams.get('q') || undefined,
-          limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined,
+          bookId: validateString('bookId', url.searchParams.get('bookId') || undefined, { max: 64 }),
+          q: validateString('q', url.searchParams.get('q') || undefined, { max: LIMITS.TITLE }),
+          limit: validateLimit(url.searchParams.get('limit')),
           includeDisabled: url.searchParams.get('includeDisabled') !== '0',
         });
         return sendJson(res, 200, { ok: true, items, stats: svc.worldBookStats() });
       }
 
       if (req.method === 'GET' && path === '/api/worldbook/injections') {
-        const originKey = url.searchParams.get('originKey') || undefined;
-        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        const originKey = validateString('originKey', url.searchParams.get('originKey') || undefined, {
+          max: LIMITS.ORIGIN_KEY,
+        });
+        const limit = validateLimit(url.searchParams.get('limit'));
         return sendJson(res, 200, { ok: true, items: svc.worldBookInjections(originKey, limit) });
       }
 
       if (req.method === 'POST' && path === '/api/worldbook/entry') {
-        const input = validateWorldBookInput(await readBody(req));
+        const input = validateWorldBookInput(await readScopedBody());
         const entry = svc.worldBookUpsert(input);
         return sendJson(res, 200, { ok: true, entry });
       }
 
       if (req.method === 'POST' && path === '/api/worldbook/entry/delete') {
-        const body = await readBody(req);
-        if (!body.id) return sendJson(res, 400, { ok: false, error: '缺少 id' });
+        const body = await readScopedBody();
+        const id = validateString('id', body.id, { required: true, max: 64, trim: true });
         // 软删（enabled=0）。真删只走 CLI/测试，HTTP 不暴露。
-        const result = svc.worldBookDelete(body.id);
+        const result = svc.worldBookDelete(id);
         return sendJson(res, 200, { ok: true, ...result });
       }
 
       if (req.method === 'POST' && path === '/api/worldbook/resolve') {
-        const body = await readBody(req);
+        const body = await readScopedBody();
         // ★ 这里故意【默认只算不写】：调试接口被反复调用不该污染注入记账。
         //   需要记账时显式传 record:true（桥接的唤醒路径用它）。
         const result = svc.worldBookResolve({
-          scanText: body.scanText ?? '',
-          originKey: body.originKey ?? '',
-          options: body.options ?? {},
-          record: body.record === true,
-          turn: body.turn ?? 0,
+          scanText: validateString('scanText', body.scanText ?? '', {
+            max: LIMITS.SCAN_TEXT,
+          }),
+          originKey: validateString('originKey', body.originKey ?? '', {
+            max: LIMITS.ORIGIN_KEY,
+          }),
+          options: validateObject('options', body.options, {
+            maxBytes: LIMITS.OPTIONS_BYTES,
+          }) ?? {},
+          record: validateBool('record', body.record) ?? false,
+          turn: validateInt('turn', body.turn, { min: 0, max: LIMITS.TURN_MAX }) ?? 0,
         });
         return sendJson(res, 200, { ok: true, ...result });
       }
 
       if (req.method === 'POST' && path === '/api/worldbook/inject') {
-        const body = await readBody(req);
-        if (!body.originKey) return sendJson(res, 400, { ok: false, error: '缺少 originKey' });
+        const body = await readScopedBody();
         const result = svc.worldBookInject({
-          originKey: body.originKey,
-          entryIds: body.entryIds ?? [],
-          turn: body.turn,
+          originKey: validateString('originKey', body.originKey, {
+            required: true,
+            max: LIMITS.ORIGIN_KEY,
+          }),
+          entryIds: validateStringArray('entryIds', body.entryIds ?? [], {
+            maxItems: LIMITS.ENTRY_IDS,
+            maxLen: 64,
+          }),
+          turn: validateInt('turn', body.turn, { min: 0, max: LIMITS.TURN_MAX }),
         });
         return sendJson(res, 200, { ok: true, ...result });
       }

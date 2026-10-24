@@ -77,7 +77,15 @@ export function verifyEvidence(evidence, rawText) {
 
     if (bestScore >= 0.8 && bestStart !== -1) {
       const repaired = rawChars.slice(bestStart, bestStart + L).join('');
-      return { ok: true, evidence: repaired, repaired: true };
+      // ★ fuzzy=true：这是「按相似度猜出来的原文片段」，不是 LLM 逐字复制的。
+      //   生产路径必须把它当作待确认，不能自动落库（否则改写内容会被洗成原文证据）。
+      return {
+        ok: true,
+        evidence: repaired,
+        repaired: true,
+        fuzzy: true,
+        score: Number(bestScore.toFixed(4)),
+      };
     }
 
     return {

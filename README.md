@@ -89,18 +89,19 @@ node src/umem/server.js            # 启动 HTTP 记忆接口
 
 ```bash
 node src/umem/service.test.js              # 26 tests
-node src/umem/data-consistency.test.js     # 14 tests  事务/去重/重写/迁移
-node src/umem/server.test.js               # 5 tests   HTTP 边界
-node src/umem/validation.test.js           # 14 tests  输入校验/世界书 v2 拒绝
+node src/umem/data-consistency.test.js     # 22 tests  事务/去重/重写/迁移合并
+node src/umem/server.test.js               # 12 tests  HTTP 边界/身份/token
+node src/umem/validation.test.js           # 18 tests  输入校验/分页/世界书 v2
 node src/memory/index.test.js              # 12 tests
 node src/extract/extract.test.js           # 19 tests
-node src/extract/owner-time.test.js        # 11 tests  evidence 归属/时区
+node src/extract/owner-time.test.js        # 14 tests  evidence 归属/时区/模糊修复
+node src/extract/llm-boundary.test.js      # 12 tests  重试分类/响应上限/开关
 node src/collect/collect.test.js           # 15 tests
 node src/collect/onebot-timeout.test.js    # 6 tests   超时/响应上限
 node src/collect/run-config.test.js        # 4 tests   配置不依赖固定盘符
 ```
 
-**122 项单元测试，0 失败。**
+**160 项单元测试，0 失败。**
 
 ---
 
@@ -119,24 +120,34 @@ node src/collect/run-config.test.js        # 4 tests   配置不依赖固定盘�
 
 ### 信任边界
 
-服务只监听 `127.0.0.1`，唯一信任根是 `Authorization: Bearer <token>`（首次启动生成，写 `0600`）。
-token 等价于「本机可信桥接进程」的身份 —— 拿到它就能以任意 `as` 读取、以任意 `source` 记账。
-所以：**不要把端口映射到公网或隧道、不要多进程共享 token 文件、不要把 token 写进日志或备份。**
+服务只监听 `127.0.0.1`，鉴权用 Bearer token（主令牌首次启动生成，权限 `0600`）。
+**区分「服务身份」与「用户身份」**：
 
+| 令牌 | 身份 | 说明 |
+|---|---|---|
+| 主令牌（`umem-token`） | 服务身份 | 可注入任意 `as`（真实说话人），等价于本机可信桥接；只给桥接进程 |
+| 管理令牌（`UMEM_ADMIN_TOKEN`，可选） | 运维身份 | 人员授权/迁移/审计；普通读写接口也可用 |
+| 普通令牌（`UMEM_CLIENT_TOKEN` + `UMEM_CLIENT_AS`，可选） | 用户身份 | 身份由服务端绑定，**不能**指定 `as`/`actor`/`source`，不能访问管理接口 |
+
+- 普通令牌冒充 owner：`GET /api/recall?as=qq:owner` → 403；POST 里带 `as`/`actor`/`source` 同样 403。
 - `/health` 免鉴权，但只返回 `{ ok, version }`；统计走鉴权的 `/api/stats`。
 - token 比较用 SHA-256 定长 + `timingSafeEqual`，避免前缀时序侧信道。
-- **可选能力拆分**：设置 `UMEM_ADMIN_TOKEN` 后，人员授权 / 社交库迁移 / 审计查询必须改用管理令牌；
-  不设置则保持单信任域（向后兼容）。启用前注意桥接也调用 `person/grant`。
 - POSIX 下若已有 token 文件权限过宽，启动会打印警告（不含 token 内容）。
+- 仍然：**不要把端口映射到公网或隧道、不要多进程共享 token 文件、不要把 token 写进日志或备份。**
 
 ### 外部大模型的数据边界
 
-`src/extract/llm.js` 默认把**候选窗口**（不是整库）发送到外部模型服务。两个开关：
+`src/extract/llm.js` 默认把**候选窗口**（不是整库）发送到外部模型服务。
 
 | 变量 | 作用 |
 |---|---|
 | `UMEM_LLM_ENABLED=0` | 完全禁用外部发送（离线/敏感环境），抽取会以明确错误失败 |
 | `UMEM_LLM_MAX_INPUT_CHARS` | 单次发送字符上限（默认 100000）；超限**拒绝而不是截断**（截断会破坏 evidence 溯源） |
+| `UMEM_LLM_MAX_RESPONSE_BYTES` | 响应体上限（默认 1 MiB），超限拒绝解析 |
+| `UMEM_LLM_ENDPOINT` | 覆盖默认端点（测试/私有网关用） |
+
+重试策略：**只重试 429 / 5xx / 网络错误**（含超时）；4xx、认证失败、非法 JSON、空 content、
+响应超限一律直接失败，错误信息不含 key 与用户内容。
 
 部署前仍需明确：密钥权限、供应商的数据保留策略。
 

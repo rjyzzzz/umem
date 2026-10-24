@@ -188,7 +188,15 @@ export function verifyEvidence(evidence, rawText) -> Result
  */
 
 /** 用 OpenCode Go 的后端；测试不用它，生产用它 */
-export function createOpenCodeLlm({ model = 'deepseek-v4.1-flash', keyPath, timeoutMs = 180000 } = {}) -> LlmFn
+export function createOpenCodeLlm({
+  model, keyPath, timeoutMs,
+  enabled,          // 默认取 UMEM_LLM_ENABLED（'0'/'false'/'off' = 完全禁用发送）
+  maxInputChars,    // 默认取 UMEM_LLM_MAX_INPUT_CHARS（默认 100000）
+  maxResponseBytes, // 默认取 UMEM_LLM_MAX_RESPONSE_BYTES（默认 1 MiB）
+  maxRetries = 2,
+  retryDelayMs = 1000,
+  endpoint,         // 默认取 UMEM_LLM_ENDPOINT
+} = {}) -> LlmFn
 
 /** 桩：返回固定响应，供测试与烟测 */
 export function createStubLlm(responses) -> LlmFn
@@ -196,11 +204,16 @@ export function createStubLlm(responses) -> LlmFn
 
 **`createOpenCodeLlm` 要求**：
 - 直接 `fetch` OpenCode Go 的 OpenAI 兼容端点（**不要 spawn 子进程**，沙箱下会 EPERM）
-- base: `https://opencode.ai/zen/go/v1/chat/completions`
+- base: `https://opencode.ai/zen/go/v1/chat/completions`（可用 `UMEM_LLM_ENDPOINT` 覆盖）
 - 从 `keyPath`（默认 `<workspace>/.secrets/opencode-go.key`）读 key，**永远不要打印 key**
 - 带 `x-opencode-session` 与 `user-agent: dsh-agent/1.0` 头（合规要求）
-- 5xx/429 自动重试 3 次（指数退避）
+- **重试只针对可恢复错误**：429 / 5xx / 明确的网络错误（fetch 失败、连接重置、超时）。
+  4xx（含 401/403）、非法 JSON、空 content、响应超限**一律不重试**，直接失败。
+- 重试次数 `maxRetries`（默认 2，即最多 3 次），指数退避
+- **响应体上限**：先看 `Content-Length`，再按实际累计字节数兜底（默认 1 MiB），超限拒绝解析
+- **输入上限**：`prompt.length > maxInputChars` 直接拒绝发送（不截断——截断会破坏 evidence 溯源）
 - 返回 `choices[0].message.content`；若该字段为空但有 `reasoning_content`，**抛错而不是拿 reasoning**（教训：kimi 系会把内容写进 reasoning，导致 JSON 解析失败）
+- 错误信息不得包含 key 或完整用户内容
 
 ---
 
@@ -266,6 +279,9 @@ messages
 - `evidence` 入库时用**修复后的真实切片**
 - **重复片段绝不静默归属**：多条消息都包含同一 evidence 时，取「第一条」是错误行为；
   必须走 `needsConfirmation` 或由可验证的 `messageIndex` 定夺
+- **模糊修复不自动落库**：只有精确匹配与空白归一化匹配（`repaired=true` 且无 `fuzzy`）可直接入库；
+  相似度 ≥ 0.8 的模糊修复（`verifyEvidence` 返回 `fuzzy:true` + `score`）必须进
+  `needsConfirmation`（`reason='fuzzy-evidence'`），绝不把改写内容洗成原文证据
 - **模型给的 `messageIndex` 不可直接信任**：必须验证该条消息确实包含这段 evidence，
   验证不过就当作没给
 - **时间只用 epoch**：`Message.ts` 是唯一真相；`parseTimeHint()` 只用于没有 ts 的历史数据，

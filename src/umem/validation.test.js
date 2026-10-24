@@ -209,13 +209,136 @@ test('世界书条目缺 title → 400', async () => {
   }
 });
 
-test('唯一约束冲突映射成 409，其余 SQLite 异常仍是 500', () => {
+test('错误映射：唯一约束 409、权限 403、校验 400、内部故障 500', () => {
   const unique = mapError(new Error('UNIQUE constraint failed: memory.kind, memory.subject'));
   assert.equal(unique.status, 409);
   assert.equal(unique.message.includes('constraint failed'), false, '不应回显底层 SQL 细节');
 
-  const other = mapError(new Error('database disk image is malformed'));
-  assert.equal(other.status, 500);
+  // ★ 旧实现把 /cannot/ 一律当 403，导致内部故障被伪装成权限问题
+  const internal = mapError(new Error('cannot open database'));
+  assert.equal(internal.status, 500);
+  assert.equal(internal.message, '内部错误', '不向客户端回显底层细节');
+
+  assert.equal(mapError(new Error('cannot start a transaction within a transaction')).status, 500);
+  assert.equal(mapError(new Error('fts5: syntax error near "x"')).status, 500);
+  assert.equal(mapError(new Error('权限不足')).status, 403);
+
+  const validation = mapError(Object.assign(new Error('text 必填'), { name: 'ValidationError' }));
+  assert.equal(validation.status, 400);
+
+  // 显式 status 优先于文本猜测
+  assert.equal(mapError(Object.assign(new Error('随便什么文本'), { status: 404 })).status, 404);
+  assert.equal(mapError(new Error('database disk image is malformed')).status, 500);
+});
+
+test('分页接口统一校验 limit（1~500，拒绝 0/负数/NaN/Infinity/小数）', async () => {
+  const ctx = await setup();
+  try {
+    const badValues = ['0', '-1', 'abc', 'Infinity', 'NaN', '1.5', '501'];
+    const paths = [
+      '/api/audit?limit=',
+      '/api/worldbook/list?limit=',
+      '/api/worldbook/injections?limit=',
+      '/api/affinity/history?limit=',
+    ];
+    for (const prefix of paths) {
+      for (const value of badValues) {
+        const r = await call(ctx.base, prefix + value, { token: ctx.token });
+        assert.equal(r.status, 400, `${prefix}${value} 应返回 400，实际 ${r.status}`);
+      }
+      const ok = await call(ctx.base, prefix + '500', { token: ctx.token });
+      assert.equal(ok.status, 200, `${prefix}500 应合法`);
+    }
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('世界书 resolve / inject：类型与大小边界', async () => {
+  const ctx = await setup();
+  try {
+    const resolve = (extra) =>
+      call(ctx.base, '/api/worldbook/resolve', {
+        token: ctx.token,
+        method: 'POST',
+        body: { scanText: '测试', originKey: 'group:1', ...extra },
+      });
+
+    assert.equal((await resolve({ scanText: 'x'.repeat(LIMITS.SCAN_TEXT + 1) })).status, 400);
+    assert.equal((await resolve({ options: [] })).status, 400);
+    assert.equal((await resolve({ options: { blob: 'x'.repeat(LIMITS.OPTIONS_BYTES + 100) } })).status, 400);
+    assert.equal((await resolve({ turn: 'NaN' })).status, 400);
+    assert.equal((await resolve({ turn: -1 })).status, 400);
+    assert.equal((await resolve({ record: 'true' })).status, 400);
+    assert.equal((await resolve({})).status, 200);
+
+    const inject = (extra) =>
+      call(ctx.base, '/api/worldbook/inject', {
+        token: ctx.token,
+        method: 'POST',
+        body: { originKey: 'group:1', ...extra },
+      });
+
+    assert.equal((await inject({ entryIds: 'not-array' })).status, 400);
+    assert.equal(
+      (await inject({ entryIds: Array.from({ length: LIMITS.ENTRY_IDS + 1 }, (_, i) => `e${i}`) })).status,
+      400
+    );
+    assert.equal((await inject({ turn: -1 })).status, 400);
+    assert.equal(
+      (await call(ctx.base, '/api/worldbook/inject', {
+        token: ctx.token,
+        method: 'POST',
+        body: { entryIds: [] },
+      })).status,
+      400,
+      '缺 originKey 应 400'
+    );
+    assert.equal((await inject({ entryIds: ['e1'], turn: 3 })).status, 200);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('世界书 v2：类型不合法时拒绝（1 / "true" / 字符串 scope）', async () => {
+  const u = new UnifiedMemory({ dbPath: ':memory:' });
+  u.init();
+  try {
+    assert.throws(
+      () => u.worldBookUpsert({ id: 'a', title: 't', content: 'c', recursive: 1 }),
+      /recursive 必须是布尔值/
+    );
+    assert.throws(
+      () => u.worldBookUpsert({ id: 'b', title: 't', content: 'c', allowMultipleInGroup: 'true' }),
+      /必须是布尔值/
+    );
+    assert.throws(
+      () => u.worldBookUpsert({ id: 'c', title: 't', content: 'c', maxRecursiveDepth: '3' }),
+      /必须是整数/
+    );
+    assert.throws(
+      () => u.worldBookUpsert({ id: 'd', title: 't', content: 'c', scope: { groups: 'not-array' } }),
+      /必须是字符串数组/
+    );
+    assert.throws(
+      () => u.worldBookUpsert({ id: 'e', title: 't', content: 'c', scope: [] }),
+      /必须是对象/
+    );
+  } finally {
+    u.close();
+  }
+
+  const ctx = await setup();
+  try {
+    const r = await call(ctx.base, '/api/worldbook/entry', {
+      token: ctx.token,
+      method: 'POST',
+      body: { id: 'e1', title: '标题', content: '内容', recursive: 1 },
+    });
+    assert.equal(r.status, 400);
+  } finally {
+    await teardown(ctx);
+  }
 });
 
 test('世界书 v2 字段（recursive / 冷却 / 互斥组）在 HTTP 边界被明确拒绝', async () => {

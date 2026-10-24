@@ -105,12 +105,29 @@
 | `archived` | 重新激活（`status='active'`）——「重新写入 = 这条记忆重新出现」 |
 | `deleted` | **不复活**。查询与唯一索引都排除 deleted，因此会新建一行，旧行保持 `deleted` |
 
-调用方显式传了 `expiresAt` 时一律以调用方为准（含「清空过期时间」以外的一切覆盖）。
+**`expiresAt` 的三态语义**（必须严格区分）：
+
+| 传入 | 行为 |
+|---|---|
+| 未提供（键不存在） | 沿用已有过期时间；新建时按 kind 的默认 TTL |
+| 数字 / 日期字符串 | 以调用方为准（重新设定） |
+| **显式 `null`** | **明确清除过期时间**（`expires_at = NULL`），记录会重新可见 |
+
+HTTP 校验器 `validateMemoryInput()` 只在请求体里**真的出现** `expiresAt` 时才写这个键，
+因此 `{"expiresAt": null}` 与不传 `expiresAt` 在语义上是两件事。
 
 **结构迁移**：`schema_migration` 表记录已执行迁移；`Store.init()` 在 exec schema 之后运行迁移，
 每条迁移整体在一个事务里，失败不记账（下次启动重试）。首个迁移 `2026-10-23-01-memory-dedup-key`
-负责「合并重复行 → 删除旧索引 → 建新索引」；合并时保留 id 最小行、敏感度取 max、任一行为 active 则 active、
-`created_at` 取最早、`updated_at` 取最晚、其余可空字段取「保留行优先，空则用其他行的值」。
+负责「合并重复行 → 删除旧索引 → 建新索引」。合并规则：
+
+- 保留 id 最小行；`sensitivity` 取 max；任一行为 `active` 则结果 `active`；
+- `created_at` 取最早、`updated_at` 取最晚；
+- **`expires_at`**：只要有一行为 `NULL`（永不过期）结果就是 `NULL`；否则取最晚的过期时间
+  —— 绝不因为某一行已过期而把 active 记录永久隐藏；
+- `origin_key` / `origin_kind` / `evidence` / `evidence_ref` / `extra`：保留行优先，
+  冲突值**写入审计**（`action='migration-merge'`，`detail.conflicts` 记录各字段的多个取值），
+  绝不静默丢弃；`extra` 做浅合并，缺的键从其他行补齐；
+- 迁移结果（合并组数 / 行数 / 冲突数）记录在 `store.migrationReports`。
 
 ## 5. 各文件职责
 
@@ -515,11 +532,29 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 | `POST /api/migrate/socialv2` | 社交库迁移 |
 | `GET /api/audit` | 审计查询 |
 
-管理令牌对普通接口同样有效；主令牌访问管理接口返回 403（`该接口需要管理令牌`）。
+管理令牌对普通接口同样有效（已测试）；主令牌访问管理接口返回 403（`该接口需要管理令牌`）。
 启动时若未配置，会打印一次提示。
 
 > 部署注意：桥接当前会调用 `person/grant`。启用该变量前，要么给桥接进程配置管理令牌，
 > 要么把人员管理改走 CLI —— 否则桥接的管理命令会 403。
+
+### 8.1 服务身份 vs 用户身份（两类令牌）
+
+| 令牌 | 身份语义 | 权限 |
+|---|---|---|
+| 主令牌（`umem-token`，首次启动生成） | **服务身份**：本机可信桥接进程 | 可注入任意 `as`（真实说话人）；全部读写接口 |
+| 管理令牌（`UMEM_ADMIN_TOKEN`，可选） | **运维身份** | 管理接口 + 普通读写接口 |
+| 普通令牌（`UMEM_CLIENT_TOKEN` + `UMEM_CLIENT_AS`，可选） | **用户身份**：身份由服务端绑定 | 只能以绑定身份访问；**不能**指定 `as` / `actor` / `source`；不能访问管理接口 |
+
+普通令牌的判定规则（`server.js`）：
+
+- GET：请求里出现 `as` 且 `as !== UMEM_CLIENT_AS` → 403；不带 `as` 时服务端自动填入绑定身份。
+- POST：body 里出现 `as` / `actor`（且不等于绑定身份）或 `source !== 'ai'` → 403；
+  否则服务端把 `as` / `actor` 覆盖成绑定身份。
+- 配置了 `UMEM_CLIENT_TOKEN` 却没配 `UMEM_CLIENT_AS` → 启动直接抛错。
+
+**主令牌 = 服务身份 = 完全信任**：它必须能注入真实说话人，否则桥接无法工作。
+因此主令牌只应交给桥接进程，不能给插件、子代理或 AI；需要给第三方读权限时，用普通令牌。
 
 ## 9. 输入校验与错误码（第三批）
 
@@ -536,15 +571,23 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 | `evidence` | 字符串 ≤ 8 KiB（允许换行） |
 | `evidenceRef` | 字符串 ≤ 512 |
 | `extra` | 序列化后 ≤ 8 KiB |
-| `expiresAt` | epoch 毫秒或可解析日期 → 统一转 epoch |
-| `limit` | 整数 1~500 |
+| `expiresAt` | epoch 毫秒或可解析日期 → 统一转 epoch；**显式 `null` = 清除过期时间** |
+| `limit` | 整数 1~500（`/api/audit`、`/api/worldbook/list`、`/api/worldbook/injections`、`/api/affinity/history`、`/api/recall`、`/api/about` 统一） |
+| `scanText` | 字符串 ≤ 200 KiB（`/api/worldbook/resolve`） |
+| `options` | 必须是对象，序列化后 ≤ 16 KiB（`/api/worldbook/resolve`） |
+| `entryIds` | 字符串数组，≤ 200 项、单项 ≤ 64（`/api/worldbook/inject`） |
+| `turn` | 整数 0 ~ 1,000,000 |
 | 世界书条目 | `id` 限 `[A-Za-z0-9_.:-]{1,64}`；`title` ≤ 200；`content` ≤ 64 KiB；关键词数组 ≤ 50 条 |
 
 错误码约定：
 
 - **400**：客户端输入错误（类型/长度/枚举/范围/JSON 大小），**校验失败不产生任何写入**；
 - **409**：明确的唯一约束冲突（`uq_memory_kind_subject_text`），不回显底层 SQL 细节；
-- **500**：真正的内部故障（磁盘、SQLite 损坏等）——**不得**被伪造成 4xx。
+- **500**：真正的内部故障（磁盘、SQLite 损坏、FTS/事务错误等）——**不得**被伪造成 4xx。
+
+`mapError()` 的顺序：显式 `status` → `ValidationError`(400) → `UNIQUE`(409) →
+明确的权限文本(403) → 明确的「未找到」(404) → 其余一律 500（消息只回「内部错误」）。
+**不再**把 `/cannot|permission|unauthorized/` 之类宽泛文本判成 403。
 
 未知字段在边界被丢弃，不会透传到存储层。
 
@@ -560,6 +603,15 @@ v1 运行时只实现：关键词匹配 / `constant` / `activationLogic` / 预�
 - `allowMultipleInGroup: true`
 - `cooldownTurns > 0`
 - `scope.groups` / `scope.speakerIds` / `scope.blockGroups` 非空
+
+**先规范化再判断**（`validate.normalizeWorldBookV2Input()`，三条路径共用）：
+
+| 字段 | 类型要求 |
+|---|---|
+| `recursive` / `allowMultipleInGroup` | 必须真布尔值（`1` / `'true'` 一律 400） |
+| `maxRecursiveDepth` / `cooldownTurns` | 必须真整数（`'3'` 一律 400，不做字符串强转） |
+| `exclusiveGroup` | 字符串 |
+| `scope` | 对象或 JSON 字符串；`groups/speakerIds/blockGroups/sessions/blockSessions` 必须是字符串数组，`global` 必须是布尔值 |
 
 **编辑历史条目的例外**（否则旧版本存过的 v2 条目将永远无法再编辑）：
 

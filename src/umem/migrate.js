@@ -3,24 +3,46 @@ import { defaultSensitivity } from './constants.js';
 
 /**
  * 把桥接 social-v2.json 导入统一记忆库。
+ *
+ * ★ 去重语义必须与 `remember()` 完全一致，否则会出现「迁移重复导入」或「该导的没导」：
+ *   - 键是 **(kind, subject, text)**，且只把 `status='active'` 视为「已存在」；
+ *   - `deleted` 行不算已存在：它不会被 remember() 复活，应允许新建一条；
+ *   - `archived` / 已过期行也不算已存在：交给 remember() 按当前重写语义处理
+ *     （archived 会重新激活，过期会续期），而不是被旧行挡住。
+ *
+ * 计数含义（每个字段都必须准确）：
+ *   - imported    真正写入（created + reactivated + updated）的条数
+ *   - created     新增行数
+ *   - reactivated 把 archived 行重新激活的条数
+ *   - skipped     已有 active 行、跳过的条数
+ *   - actualNew   created 的别名，保留旧字段名
+ *
  * @param {UnifiedMemory} svc
  * @param {string} socialV2Path
- * @returns {{ imported: number, skipped: number }}
+ * @returns {{imported:number, created:number, reactivated:number, skipped:number, actualNew:number}}
  */
 export function migrateFromSocialV2(svc, socialV2Path) {
   const raw = readFileSync(socialV2Path, 'utf8');
   const data = JSON.parse(raw);
 
-  const existsStmt = svc.store.db.prepare(
-    'SELECT 1 FROM memory WHERE origin_key = ? AND kind = ? AND text = ?'
+  // 与 remember() 的去重键一致；只看 active，确保 deleted/archived 不阻挡新数据
+  const existsActive = svc.store.db.prepare(
+    "SELECT 1 FROM memory WHERE kind = ? AND subject = ? AND text = ? AND status = 'active' LIMIT 1"
   );
 
-  let imported = 0;
-  let skipped = 0;
-  // ★ imported 只统计「真的调了 remember 的次数」，不代表真的新增了行 ——
-  //   upsert 语义去重会把重复的合并到已有条目上，这时 imported 会虚高。
-  //   实测被这个数字误导过（报 imported:53，实际一条没进）。所以另给一个真实增量。
-  const countBefore = svc.store.stats().memories;
+  const counts = { imported: 0, created: 0, reactivated: 0, skipped: 0 };
+
+  const importOne = (input) => {
+    svc.remember(input, {
+      onOutcome: (outcome) => {
+        counts.imported += 1;
+        if (outcome === 'created') counts.created += 1;
+        else if (outcome === 'reactivated') counts.reactivated += 1;
+      },
+    });
+  };
+
+  const shouldSkip = (kind, subject, text) => Boolean(existsActive.get(kind, subject, text));
 
   // 真实文件形如 { paused, conversations: { '<key>': {...} } }；
   // 测试里用的是平铺形状 { '<key>': {...} }。两种都认。
@@ -37,14 +59,14 @@ export function migrateFromSocialV2(svc, socialV2Path) {
     const { originKind, author } = parseSessionKey(originKey);
     const sensitivity = defaultSensitivity(originKind);
 
-    // activeTopics[] → topic
+    // activeTopics[] → topic（subject 固定 'self'）
     for (const t of session.activeTopics || []) {
       const text = t.text || '';
-      if (existsStmt.get(originKey, 'topic', text)) {
-        skipped++;
+      if (shouldSkip('topic', 'self', text)) {
+        counts.skipped++;
         continue;
       }
-      svc.remember({
+      importOne({
         kind: 'topic',
         subject: 'self',
         author,
@@ -57,17 +79,16 @@ export function migrateFromSocialV2(svc, socialV2Path) {
           pendingQuestion: t.pendingQuestion,
         },
       });
-      imported++;
     }
 
-    // pendingThoughts[] → thought
+    // pendingThoughts[] → thought（subject 固定 'self'）
     for (const t of session.pendingThoughts || []) {
       const text = t.text || JSON.stringify(t);
-      if (existsStmt.get(originKey, 'thought', text)) {
-        skipped++;
+      if (shouldSkip('thought', 'self', text)) {
+        counts.skipped++;
         continue;
       }
-      svc.remember({
+      importOne({
         kind: 'thought',
         subject: 'self',
         author,
@@ -80,10 +101,9 @@ export function migrateFromSocialV2(svc, socialV2Path) {
           expiresAt: t.expiresAt,
         },
       });
-      imported++;
     }
 
-    // memberImpressions{} → impression（每人一条）
+    // memberImpressions{} → impression（subject 是 name:<名字>，不同成员必须各自保留）
     for (const [name, imp] of Object.entries(session.memberImpressions || {})) {
       // 桥接存的形状是 { traits: [ '...', '...' ], interactionCount, lastSeenAt }，
       // 没有 text 字段。直接 JSON.stringify 落库会让 AI 读到一坨转义 JSON，
@@ -100,13 +120,14 @@ export function migrateFromSocialV2(svc, socialV2Path) {
         text = String(imp);
       }
 
-      if (existsStmt.get(originKey, 'impression', text)) {
-        skipped++;
+      const subject = `name:${name}`;
+      if (shouldSkip('impression', subject, text)) {
+        counts.skipped++;
         continue;
       }
-      svc.remember({
+      importOne({
         kind: 'impression',
-        subject: `name:${name}`,
+        subject,
         author,
         text,
         sensitivity,
@@ -121,12 +142,16 @@ export function migrateFromSocialV2(svc, socialV2Path) {
             }
           : { name },
       });
-      imported++;
     }
   }
 
-  const countAfter = svc.store.stats().memories;
-  return { imported, skipped, actualNew: countAfter - countBefore };
+  return {
+    imported: counts.imported,
+    created: counts.created,
+    reactivated: counts.reactivated,
+    skipped: counts.skipped,
+    actualNew: counts.created,
+  };
 }
 
 function parseSessionKey(key) {

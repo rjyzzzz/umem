@@ -8,6 +8,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { UnifiedMemory } from './service.js';
 import { Store } from './store.js';
+import { migrateFromSocialV2 } from './migrate.js';
 import { tokenize } from '../memory/tokenize.js';
 
 const FIXED_NOW = 1_700_000_000_000;
@@ -316,6 +317,301 @@ function ftsRowIdsRaw(store) {
     return [];
   }
 }
+
+// ── 5. expiresAt 显式清除（null vs 未提供）──────────────────────
+
+test('expiresAt:null 明确清除过期时间（active / expired / archived）', () => {
+  let now = FIXED_NOW;
+  const u = makeU(() => now);
+
+  const active = u.store.remember({ kind: 'note', author: 'ai', text: '有期限', expiresAt: now + 10_000 });
+  assert.equal(active.expires_at, now + 10_000);
+
+  const cleared = u.store.remember({ kind: 'note', author: 'ai', text: '有期限', expiresAt: null });
+  assert.equal(cleared.id, active.id);
+  assert.equal(cleared.expires_at, null, 'null 应清除过期时间');
+
+  // 未提供 → 沿用已有过期时间
+  u.store.remember({ kind: 'note', author: 'ai', text: '保留期限', expiresAt: now + 10_000 });
+  const kept = u.store.remember({ kind: 'note', author: 'ai', text: '保留期限' });
+  assert.equal(kept.expires_at, now + 10_000);
+
+  // expired → 显式 null 清除并重新可见
+  now = FIXED_NOW + 60_000;
+  const expired = u.store.remember({ kind: 'thought', author: 'ai', text: '过期念头', expiresAt: now - 1000 });
+  const renewed = u.store.remember({ kind: 'thought', author: 'ai', text: '过期念头', expiresAt: null });
+  assert.equal(renewed.expires_at, null);
+  assert.ok(u.recall({ as: 'qq:1' }).items.some((m) => m.id === expired.id));
+
+  // archived → 重新激活 + 清除
+  u.store.db.prepare("UPDATE memory SET status='archived', expires_at=? WHERE id=?").run(now + 5000, active.id);
+  const back = u.store.remember({ kind: 'note', author: 'ai', text: '有期限', expiresAt: null });
+  assert.equal(back.status, 'active');
+  assert.equal(back.expires_at, null);
+  u.close();
+});
+
+// ── 6. 迁移合并：expires / 冲突 / 回滚 ───────────────────────────
+
+function makeLegacyDb(rows) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-legacy-'));
+  const dbPath = path.join(dir, 'legacy.db');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(`
+    CREATE TABLE memory (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL, subject TEXT NOT NULL DEFAULT 'self', author TEXT NOT NULL,
+      text TEXT NOT NULL, sensitivity INTEGER NOT NULL DEFAULT 0,
+      origin_key TEXT, origin_kind TEXT, evidence TEXT, evidence_ref TEXT, extra TEXT,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER,
+      expires_at INTEGER, status TEXT NOT NULL DEFAULT 'active'
+    );
+    CREATE UNIQUE INDEX uq_memory_origin_kind_text
+      ON memory(origin_key, kind, text) WHERE origin_key IS NOT NULL;
+    CREATE VIRTUAL TABLE memory_fts USING fts5(
+      text_tokens, content='', contentless_delete=1, tokenize='unicode61'
+    );
+  `);
+  const ins = raw.prepare(`
+    INSERT INTO memory (kind, subject, author, text, sensitivity, origin_key, origin_kind,
+                        evidence, evidence_ref, extra, created_at, updated_at, expires_at, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  let i = 0;
+  for (const r of rows) {
+    i += 1;
+    ins.run(
+      r.kind ?? 'impression',
+      r.subject ?? 'name:张三',
+      r.author ?? 'ai',
+      r.text ?? '他特别爱较真',
+      r.sensitivity ?? 0,
+      r.origin_key ?? null,
+      r.origin_kind ?? null,
+      r.evidence ?? null,
+      r.evidence_ref ?? null,
+      r.extra ?? null,
+      r.created_at ?? FIXED_NOW,
+      r.updated_at ?? FIXED_NOW,
+      r.expires_at ?? null,
+      r.status ?? 'active'
+    );
+    raw.prepare('INSERT INTO memory_fts(rowid, text_tokens) VALUES (?, ?)').run(
+      i,
+      tokenize(r.text ?? '他特别爱较真')
+    );
+  }
+  raw.close();
+  return { dir, dbPath };
+}
+
+test('迁移合并：expires_at 不会保留过期值把 active 记录隐藏', () => {
+  const { dir, dbPath } = makeLegacyDb([
+    { origin_key: 'group:1', expires_at: null },
+    { origin_key: 'group:2', expires_at: FIXED_NOW - 1000 },
+    { origin_key: 'group:3', expires_at: FIXED_NOW + 100_000 },
+  ]);
+
+  const store = new Store({ dbPath, now: () => FIXED_NOW });
+  store.init();
+  try {
+    const rows = store.db.prepare('SELECT * FROM memory').all();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].expires_at, null, '只要有一行永不过期，合并结果就必须是 NULL');
+    assert.equal(store.listMemories().length, 1, '合并后的 active 记录必须可见');
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('迁移合并：字段冲突写入审计，不静默丢弃', () => {
+  const { dir, dbPath } = makeLegacyDb([
+    {
+      origin_key: 'group:1',
+      evidence: '证据A',
+      evidence_ref: 'ref-A',
+      extra: JSON.stringify({ a: 1, x: 1 }),
+      created_at: FIXED_NOW - 5000,
+      updated_at: FIXED_NOW - 100,
+    },
+    {
+      origin_key: 'group:2',
+      evidence: '证据B',
+      evidence_ref: 'ref-B',
+      extra: JSON.stringify({ a: 2, b: 2 }),
+      created_at: FIXED_NOW - 9000,
+      updated_at: FIXED_NOW,
+    },
+  ]);
+
+  const store = new Store({ dbPath, now: () => FIXED_NOW });
+  store.init();
+  try {
+    const rows = store.db.prepare('SELECT * FROM memory').all();
+    assert.equal(rows.length, 1, '合并前后行数：2 → 1');
+    const merged = rows[0];
+
+    // 保留行优先，但缺的键不能丢
+    const extra = JSON.parse(merged.extra);
+    assert.equal(extra.a, 1, '保留行的值优先');
+    assert.equal(extra.x, 1);
+    assert.equal(extra.b, 2, '另一行的独有键必须保留');
+
+    // 冲突必须有审计痕迹
+    const mergeAudit = store.listAudit(50).filter((a) => a.action === 'migration-merge');
+    assert.equal(mergeAudit.length, 1, '应写一条合并审计');
+    const detail = JSON.parse(mergeAudit[0].detail);
+    assert.deepEqual(detail.mergedIds.length, 1);
+    assert.ok(detail.conflicts.origin_key, 'origin_key 冲突要记录');
+    assert.ok(detail.conflicts.evidence, 'evidence 冲突要记录');
+    assert.ok(detail.conflicts.extra.includes('a'), 'extra 冲突键要记录');
+
+    const report = store.migrationReports['2026-10-23-01-memory-dedup-key'];
+    assert.equal(report.mergedGroups, 1);
+    assert.equal(report.mergedRows, 1);
+    assert.equal(report.conflicts, 1);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('迁移失败整体回滚：不留半合并状态，修复后可重跑', () => {
+  const { dir, dbPath } = makeLegacyDb([
+    { origin_key: 'group:1' },
+    { origin_key: 'group:2' },
+  ]);
+
+  const store = new Store({ dbPath, now: () => FIXED_NOW });
+  const original = store.db.prepare.bind(store.db);
+  store.db.prepare = (sql) => {
+    if (String(sql).includes('SET sensitivity = ?')) throw new Error('注入失败');
+    return original(sql);
+  };
+
+  assert.throws(() => store.init(), /注入失败/);
+
+  // 回滚后：数据没变、迁移没记账
+  const rowsAfterFail = store.db.prepare('SELECT * FROM memory').all();
+  assert.equal(rowsAfterFail.length, 2, '失败后不能留下半合并状态');
+  const applied = store.db.prepare('SELECT id FROM schema_migration').all();
+  assert.equal(applied.length, 0, '失败的迁移不应记账');
+
+  // 恢复后重跑成功
+  store.db.prepare = original;
+  store.init();
+  assert.equal(store.db.prepare('SELECT * FROM memory').all().length, 1);
+  assert.equal(store.db.prepare('SELECT id FROM schema_migration').all().length, 1);
+
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ── 7. social-v2 迁移：subject / status 语义 ─────────────────────
+
+function writeSocial(dir, obj) {
+  const file = path.join(dir, 'social-v2.json');
+  fs.writeFileSync(file, JSON.stringify(obj), 'utf8');
+  return file;
+}
+
+test('migrate：同 origin 同文本、不同 subject 必须各自保留', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-migrate-'));
+  const u = makeU();
+  const file = writeSocial(dir, {
+    'group:1': {
+      memberImpressions: {
+        张三: { text: '他特别爱较真' },
+        李四: { text: '他特别爱较真' },
+      },
+    },
+  });
+
+  const result = migrateFromSocialV2(u, file);
+  assert.equal(result.created, 2, '两个成员的同文本印象是两条记忆');
+  assert.equal(result.imported, 2);
+  assert.equal(result.actualNew, 2);
+
+  const rows = u.store.listMemories();
+  assert.equal(rows.length, 2);
+  assert.deepEqual(
+    rows.map((r) => r.subject).sort(),
+    ['name:张三', 'name:李四']
+  );
+  u.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('migrate：deleted 行不阻挡重新导入（且不复活旧行）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-migrate-'));
+  const u = makeU();
+  const file = writeSocial(dir, { 'group:9': { activeTopics: [{ text: '旧话题' }] } });
+
+  const first = migrateFromSocialV2(u, file);
+  assert.equal(first.created, 1);
+
+  const existing = u.store.listMemories()[0];
+  u.store.db.prepare("UPDATE memory SET status='deleted' WHERE id=?").run(existing.id);
+
+  const second = migrateFromSocialV2(u, file);
+  assert.equal(second.created, 1, 'deleted 不算已存在，应新建一条');
+  assert.equal(second.skipped, 0);
+
+  const rows = u.store.db.prepare('SELECT id, status FROM memory ORDER BY id').all();
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].status, 'deleted', '旧行必须保持 deleted');
+  assert.equal(rows[1].status, 'active');
+  u.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('migrate：archived 行重新导入会重新激活，而不是被跳过', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-migrate-'));
+  const u = makeU();
+  const file = writeSocial(dir, { 'group:8': { activeTopics: [{ text: '归档话题' }] } });
+
+  migrateFromSocialV2(u, file);
+  const existing = u.store.listMemories()[0];
+  u.store.db.prepare("UPDATE memory SET status='archived' WHERE id=?").run(existing.id);
+
+  const second = migrateFromSocialV2(u, file);
+  assert.equal(second.reactivated, 1, 'archived 不算已存在，应重新激活');
+  assert.equal(second.created, 0);
+  assert.equal(second.skipped, 0);
+
+  const row = u.store.getMemory(existing.id);
+  assert.equal(row.status, 'active');
+  u.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('migrate：重复执行计数准确（skipped / imported / actualNew）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-migrate-'));
+  const u = makeU();
+  const file = writeSocial(dir, {
+    'group:7': {
+      activeTopics: [{ text: '话题一' }],
+      pendingThoughts: [{ text: '念头一' }],
+      memberImpressions: { 王五: { text: '他挺靠谱' } },
+    },
+  });
+
+  const first = migrateFromSocialV2(u, file);
+  assert.equal(first.created, 3);
+  assert.equal(first.imported, first.created + first.reactivated);
+  assert.equal(first.actualNew, first.created);
+
+  const second = migrateFromSocialV2(u, file);
+  assert.equal(second.created, 0);
+  assert.equal(second.imported, 0);
+  assert.equal(second.skipped, 3, '第二次全部应命中 active 而跳过');
+  assert.equal(second.actualNew, 0);
+  assert.equal(u.store.listMemories().length, 3, '重复执行不能翻倍');
+
+  u.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 // ── runner ──────────────────────────────────────────────────────
 

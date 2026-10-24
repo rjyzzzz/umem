@@ -167,6 +167,20 @@ export async function extractImpressions(
           continue;
         }
 
+        // ★ 模糊修复（相似度 ≥ 0.8）只作为「候选」，不能自动落库：
+        //   它意味着 evidence 与原文并不逐字相同，归属和内容都需要人工确认。
+        //   精确匹配与空白归一化匹配（repaired 但没有 fuzzy）仍然可以直接入库。
+        if (ev.fuzzy) {
+          result.needsConfirmation.push({
+            impression: imp,
+            evidence: ev.evidence,
+            reason: 'fuzzy-evidence',
+            score: ev.score,
+            candidates: [],
+          });
+          continue;
+        }
+
         if (ev.repaired) {
           result.repaired += 1;
         }

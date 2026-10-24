@@ -10,6 +10,7 @@ import { Store } from './store.js';
 import { resolvePerson, canRead, filterReadable, redactMemory } from './acl.js';
 import { defaultSensitivity, clampSensitivity, ROLES } from './constants.js';
 import { selectForPrompt } from './select.js';
+import { normalizeWorldBookV2Input } from './validate.js';
 import {
   ACTIVATION_LOGICS,
   parseKeywordList,
@@ -157,7 +158,7 @@ export class UnifiedMemory {
   }
 
   /** 写入。没给 sensitivity 时按来源推断：私聊 1（隐私）、群聊 0（普通）。 */
-  remember(input = {}) {
+  remember(input = {}, opts = {}) {
     const payload = { ...input };
     if (payload.sensitivity === undefined || payload.sensitivity === null) {
       payload.sensitivity = defaultSensitivity(payload.originKind);
@@ -170,7 +171,7 @@ export class UnifiedMemory {
     //   审计写了但记忆没落库，审计就是假的。store.transaction 可重入，
     //   remember() 内部自己的事务会安全地加入外层，不会重复 BEGIN。
     const mem = this.store.transaction(() => {
-      const written = this.store.remember(payload);
+      const written = this.store.remember(payload, opts);
 
       this.store.audit({
         actor: written?.author ?? 'system',
@@ -613,39 +614,38 @@ export class UnifiedMemory {
    * HTTP、CLI 与内部调用三条路径。
    */
   _assertWorldBookV2Unsupported(payload, existing = null) {
-    const problems = [];
-    const scopeOf = (value) => {
-      if (typeof value === 'string') {
-        try {
-          return JSON.parse(value);
-        } catch {
-          return null;
-        }
-      }
-      return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-    };
-    const same = (incoming, stored) => JSON.stringify(incoming) === JSON.stringify(stored ?? null);
+    // ★ 先规范化 + 类型校验：`1` / `'true'` / 错误的 scope 形状都必须在这里被拒，
+    //   不能依赖 `=== true` 的严格比较 —— 内部调用会绕过它。
+    const v2 = normalizeWorldBookV2Input(payload);
+    const stored = existing ?? {};
+    const storedScope = stored.scope && typeof stored.scope === 'object' ? stored.scope : {};
+    const same = (incoming, storedValue) =>
+      JSON.stringify(incoming) === JSON.stringify(storedValue ?? null);
 
-    if (payload.recursive === true && existing?.recursive !== true) problems.push('recursive');
-    if (Number(payload.maxRecursiveDepth) > 0 && Number(existing?.maxRecursiveDepth) !== Number(payload.maxRecursiveDepth)) {
+    const problems = [];
+
+    if (v2.recursive === true && stored.recursive !== true) problems.push('recursive');
+    if (
+      v2.maxRecursiveDepth > 0 &&
+      Number(stored.maxRecursiveDepth ?? 0) !== v2.maxRecursiveDepth
+    ) {
       problems.push('maxRecursiveDepth');
     }
-    const exclusive = String(payload.exclusiveGroup ?? '').trim();
-    if (exclusive !== '' && String(existing?.exclusiveGroup ?? '').trim() !== exclusive) {
+    const exclusive = v2.exclusiveGroup == null ? '' : String(v2.exclusiveGroup).trim();
+    if (exclusive !== '' && String(stored.exclusiveGroup ?? '').trim() !== exclusive) {
       problems.push('exclusiveGroup');
     }
-    if (payload.allowMultipleInGroup === true && existing?.allowMultipleInGroup !== true) {
+    if (v2.allowMultipleInGroup === true && stored.allowMultipleInGroup !== true) {
       problems.push('allowMultipleInGroup');
     }
-    if (Number(payload.cooldownTurns) > 0 && Number(existing?.cooldownTurns) !== Number(payload.cooldownTurns)) {
+    if (v2.cooldownTurns > 0 && Number(stored.cooldownTurns ?? 0) !== v2.cooldownTurns) {
       problems.push('cooldownTurns');
     }
 
-    const incomingScope = scopeOf(payload.scope);
-    if (incomingScope) {
-      const storedScope = scopeOf(existing?.scope) ?? {};
+    if (v2.scope) {
       for (const key of ['groups', 'speakerIds', 'blockGroups']) {
-        if (Array.isArray(incomingScope[key]) && incomingScope[key].length > 0 && !same(incomingScope[key], storedScope[key])) {
+        const incoming = v2.scope[key];
+        if (Array.isArray(incoming) && incoming.length > 0 && !same(incoming, storedScope[key])) {
           problems.push(`scope.${key}`);
         }
       }

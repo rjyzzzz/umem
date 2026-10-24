@@ -20,6 +20,44 @@ function makeSessionId() {
   return parts.join('-');
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 读取响应体，带字节上限（防止上游返回超大 JSON 把内存吃光）。
+ * 先看 Content-Length，再按实际累计字节数兜底。
+ */
+async function readLimited(response, limitBytes) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > limitBytes) {
+      throw new Error(`OpenCode LLM 响应体过大（超过 ${limitBytes} 字节）`);
+    }
+    return text;
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const len = value?.byteLength ?? value?.length ?? 0;
+      total += len;
+      if (total > limitBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`OpenCode LLM 响应体过大（超过 ${limitBytes} 字节）`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try { reader.releaseLock?.(); } catch { /* ignore */ }
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 /**
  * ★ 向上查找 `.secrets/opencode-go.key`。
  *
@@ -72,10 +110,16 @@ export function createOpenCodeLlm({
   maxInputChars = Number(process.env.UMEM_LLM_MAX_INPUT_CHARS) > 0
     ? Number(process.env.UMEM_LLM_MAX_INPUT_CHARS)
     : 100_000,
+  maxResponseBytes = Number(process.env.UMEM_LLM_MAX_RESPONSE_BYTES) > 0
+    ? Number(process.env.UMEM_LLM_MAX_RESPONSE_BYTES)
+    : 1024 * 1024,
+  // 只对 429 / 5xx / 网络错误重试；4xx、非法 JSON、空 content 一律直接失败
+  maxRetries = 2,
+  retryDelayMs = 1000,
+  endpoint = process.env.UMEM_LLM_ENDPOINT || 'https://opencode.ai/zen/go/v1/chat/completions',
 } = {}) {
   const resolvedKeyPath = keyPath ?? findKeyPath();
   const sessionId = makeSessionId();
-  const endpoint = 'https://opencode.ai/zen/go/v1/chat/completions';
 
   return async function llm(prompt, { system }) {
     if (!enabled) {
@@ -110,8 +154,7 @@ export function createOpenCodeLlm({
 
     let lastError;
 
-    // 5xx / 429 自动重试 3 次，指数退避
-    for (let attempt = 0; attempt <= 3; attempt += 1) {
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -123,20 +166,34 @@ export function createOpenCodeLlm({
           signal: controller.signal,
         });
 
+        // ── 非 2xx ──────────────────────────────────────────────
+        // 只有 429 / 5xx 退避重试；4xx（含 401/403）直接失败，绝不重试。
         if (!response.ok) {
           const status = response.status;
-          const text = await response.text().catch(() => '');
-          if ((status >= 500 || status === 429) && attempt < 3) {
-            const delay = 1000 * 2 ** attempt;
-            await new Promise((r) => setTimeout(r, delay));
+          const snippet = await readLimited(response, 2048).catch(() => '');
+          if ((status === 429 || status >= 500) && attempt < maxRetries) {
+            lastError = new Error(`OpenCode LLM HTTP ${status}`);
+            await sleep(retryDelayMs * 2 ** attempt);
             continue;
           }
-          throw new Error(`OpenCode LLM HTTP ${status}: ${text.slice(0, 200)}`);
+          // 错误摘要只截 200 字，且这是服务端返回的错误信息，不含请求内容
+          throw new Error(`OpenCode LLM HTTP ${status}${snippet ? `: ${snippet.slice(0, 200)}` : ''}`);
         }
 
-        const data = await response.json().catch((err) => {
-          throw new Error(`OpenCode LLM response is not valid JSON: ${err.message}`);
-        });
+        // ── 响应体上限：先看 Content-Length，再累计实际字节 ──────
+        const declared = Number(response.headers.get('content-length'));
+        if (Number.isFinite(declared) && declared > maxResponseBytes) {
+          throw new Error(`OpenCode LLM 响应体过大（Content-Length ${declared} > ${maxResponseBytes}）`);
+        }
+        const text = await readLimited(response, maxResponseBytes);
+
+        let data;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          // 非法 JSON 不重试：上游已经回了一个完整响应，再试也是浪费额度
+          throw new Error('OpenCode LLM response is not valid JSON');
+        }
 
         const choice = data?.choices?.[0]?.message;
         const content = choice?.content;
@@ -151,15 +208,31 @@ export function createOpenCodeLlm({
 
         return String(content);
       } catch (err) {
-        lastError = err;
-        if (err.name === 'AbortError') {
-          lastError = new Error(`OpenCode LLM request timed out after ${timeoutMs}ms`);
+        const isTimeout = err?.name === 'AbortError';
+        // 明确的网络错误：fetch 失败（TypeError / cause）、连接被重置等
+        const isNetwork =
+          !isTimeout &&
+          (err?.name === 'TypeError' ||
+            err?.code === 'ECONNRESET' ||
+            err?.code === 'ECONNREFUSED' ||
+            err?.code === 'ETIMEDOUT' ||
+            Boolean(err?.cause));
+
+        if (isTimeout || isNetwork) {
+          const friendly = isTimeout
+            ? new Error(`OpenCode LLM request timed out after ${timeoutMs}ms`)
+            : new Error(`OpenCode LLM network error: ${err?.message ?? 'unknown'}`);
+          if (attempt < maxRetries) {
+            lastError = friendly;
+            await sleep(retryDelayMs * 2 ** attempt);
+            continue;
+          }
+          // 最后一次尝试仍失败：抛出可读错误，而不是裸的 AbortError
+          throw friendly;
         }
-        if (attempt < 3) {
-          const delay = 1000 * 2 ** attempt;
-          await new Promise((r) => setTimeout(r, delay));
-          continue;
-        }
+
+        // 其余错误（4xx / 非法 JSON / 空 content / 超限）立即失败，不再重试
+        throw err;
       } finally {
         clearTimeout(timer);
       }

@@ -271,8 +271,9 @@ async function main() {
       const path = flags.path || DEFAULT_SOCIAL_V2_PATH;
       const svc = openSvc();
       try {
-        const { imported, skipped } = await migrateFromSocialV2(svc, path);
-        out({ ok: true, imported, skipped, path }, json);
+        const { imported, created, reactivated, skipped, actualNew } =
+          await migrateFromSocialV2(svc, path);
+        out({ ok: true, imported, created, reactivated, skipped, actualNew, path }, json);
       } finally {
         svc.close();
       }

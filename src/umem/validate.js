@@ -21,6 +21,11 @@ export const LIMITS = Object.freeze({
   KEYWORDS: 50,
   LIMIT_MAX: 500,
   NOTE: 500,
+  // 世界书 resolve / inject 的请求体边界
+  SCAN_TEXT: 200 * 1024,
+  OPTIONS_BYTES: 16 * 1024,
+  ENTRY_IDS: 200,
+  TURN_MAX: 1_000_000,
 });
 
 export class ValidationError extends Error {
@@ -81,12 +86,13 @@ export function validateEnum(name, value, allowed, { required = false } = {}) {
   return value;
 }
 
-export function validateInt(name, value, { required = false, min, max } = {}) {
+export function validateInt(name, value, { required = false, min, max, strict = false } = {}) {
   if (value === undefined || value === null) {
     if (required) fail(name, '必填');
     return undefined;
   }
-  const n = typeof value === 'number' ? value : Number(value);
+  // strict：只接受真数字（内部调用用），不做字符串强转 —— 否则 '3' 会被当成 3 绕过类型检查
+  const n = typeof value === 'number' ? value : (strict ? NaN : Number(value));
   if (!Number.isFinite(n) || !Number.isInteger(n)) fail(name, '必须是整数');
   if (min !== undefined && n < min) fail(name, `不能小于 ${min}`);
   if (max !== undefined && n > max) fail(name, `不能大于 ${max}`);
@@ -136,11 +142,16 @@ export function validateJsonSize(name, value, maxBytes) {
   return value;
 }
 
-/** 时间：接受 epoch(ms) 或可解析的日期字符串，统一转成 epoch ms。 */
+/** 时间：接受 epoch(ms) 或可解析的日期字符串，统一转成 epoch ms。
+ *  `null` 是【明确清除过期时间】的语义，必须与「未提供」区分开。 */
 export function validateTimestamp(name, value, { required = false } = {}) {
-  if (value === undefined || value === null) {
+  if (value === undefined) {
     if (required) fail(name, '必填');
     return undefined;
+  }
+  if (value === null) {
+    if (required) fail(name, '必填');
+    return null;
   }
   if (value instanceof Date) {
     const t = value.getTime();
@@ -173,7 +184,7 @@ export function validateMemoryInput(body) {
     max: LIMITS.TEXT,
   });
 
-  return {
+  const out = {
     kind: validateEnum('kind', b.kind, KINDS) ?? 'note',
     subject: validateString('subject', b.subject, { max: LIMITS.ORIGIN_KEY }) ?? 'self',
     author: validateIdentity('author', b.author) ?? 'system',
@@ -187,8 +198,15 @@ export function validateMemoryInput(body) {
     }),
     evidenceRef: validateString('evidenceRef', b.evidenceRef, { max: LIMITS.EVIDENCE_REF }),
     extra: validateJsonSize('extra', b.extra, LIMITS.EXTRA_BYTES),
-    expiresAt: validateTimestamp('expiresAt', b.expiresAt),
   };
+
+  // ★ 只有请求体里真的出现了 expiresAt 才写这个键：
+  //   undefined = 未提供（沿用已有/默认 TTL），null = 明确清除过期时间。
+  if (Object.prototype.hasOwnProperty.call(b, 'expiresAt')) {
+    out.expiresAt = validateTimestamp('expiresAt', b.expiresAt);
+  }
+
+  return out;
 }
 
 /** POST /api/person 的请求体校验。 */
@@ -270,4 +288,115 @@ export function validateWorldBookInput(body) {
     notes: validateString('notes', b.notes, { max: 2000, allowControl: true }),
     source: validateString('source', b.source, { max: 32 }),
   };
+}
+
+/**
+ * JSON 对象校验：必须是普通对象（不是数组/null），可选限制序列化后的大小。
+ * 用于 `worldbook/resolve` 的 options 这类「结构由调用方决定」的字段。
+ */
+export function validateObject(name, value, { required = false, maxBytes } = {}) {
+  if (value === undefined || value === null) {
+    if (required) fail(name, '必填');
+    return undefined;
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    fail(name, '必须是对象');
+  }
+  if (maxBytes) validateJsonSize(name, value, maxBytes);
+  return value;
+}
+
+/** 字符串数组：限制条目数与单项长度，逐项校验类型。 */export function validateStringArray(name, value, {
+  required = false,
+  maxItems = LIMITS.ENTRY_IDS,
+  maxLen = 64,
+} = {}) {
+  if (value === undefined || value === null) {
+    if (required) fail(name, '必填');
+    return undefined;
+  }
+  if (!Array.isArray(value)) fail(name, '必须是字符串数组');
+  if (value.length > maxItems) fail(name, `最多 ${maxItems} 项`);
+  return value.map((item, i) => {
+    if (typeof item !== 'string') fail(`${name}[${i}]`, '必须是字符串');
+    if (item.length === 0) fail(`${name}[${i}]`, '不能为空');
+    if (item.length > maxLen) fail(`${name}[${i}]`, `长度不能超过 ${maxLen}`);
+    return item;
+  });
+}
+
+/**
+ * 世界书 v2 字段的【统一规范化 + 类型校验】。
+ *
+ * 为什么必须规范化：旧实现用 `payload.recursive === true` 判断，
+ * 内部调用传 `1` 或 `'true'` 就能绕过拒绝逻辑，把不生效的配置写进库里。
+ * HTTP、CLI、内部调用都必须先经过这里，再判断「是否非默认值」。
+ *
+ * 类型规则（不合法一律 400，不静默转换）：
+ * - `recursive` / `allowMultipleInGroup`：真布尔值
+ * - `maxRecursiveDepth` / `cooldownTurns`：整数
+ * - `exclusiveGroup`：字符串
+ * - `scope`：对象（或 JSON 字符串），其中 groups/speakerIds/blockGroups/sessions/blockSessions
+ *   必须是字符串数组
+ *
+ * 只返回「调用方确实提供了」的字段，未提供的字段不出现在结果里。
+ */
+export function normalizeWorldBookV2Input(input = {}) {
+  const out = {};
+
+  if (input.recursive !== undefined) {
+    out.recursive = validateBool('recursive', input.recursive);
+  }
+  if (input.allowMultipleInGroup !== undefined) {
+    out.allowMultipleInGroup = validateBool('allowMultipleInGroup', input.allowMultipleInGroup);
+  }
+  if (input.maxRecursiveDepth !== undefined) {
+    out.maxRecursiveDepth = validateInt('maxRecursiveDepth', input.maxRecursiveDepth, {
+      min: 0,
+      max: 10,
+      strict: true,
+    });
+  }
+  if (input.cooldownTurns !== undefined) {
+    out.cooldownTurns = validateInt('cooldownTurns', input.cooldownTurns, {
+      min: 0,
+      max: 1000,
+      strict: true,
+    });
+  }
+  if (input.exclusiveGroup !== undefined) {
+    out.exclusiveGroup = validateString('exclusiveGroup', input.exclusiveGroup, { max: 64 });
+  }
+  if (input.scope !== undefined) {
+    out.scope = normalizeScope(input.scope);
+  }
+
+  return out;
+}
+
+function normalizeScope(raw) {
+  let scope = raw;
+  if (typeof scope === 'string') {
+    const trimmed = scope.trim();
+    if (trimmed === '') scope = {};
+    else {
+      try {
+        scope = JSON.parse(trimmed);
+      } catch {
+        fail('scope', '必须是 JSON 对象');
+      }
+    }
+  }
+  if (scope === null) scope = {};
+  if (typeof scope !== 'object' || Array.isArray(scope)) fail('scope', '必须是对象');
+
+  const out = { ...scope };
+  if (out.global !== undefined) {
+    out.global = validateBool('scope.global', out.global);
+  }
+  for (const key of ['groups', 'speakerIds', 'blockGroups', 'sessions', 'blockSessions']) {
+    if (out[key] === undefined) continue;
+    out[key] = validateStringArray(`scope.${key}`, out[key], { maxItems: 200, maxLen: 64 });
+  }
+  return out;
 }
