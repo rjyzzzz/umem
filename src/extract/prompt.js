@@ -13,6 +13,7 @@ export function buildSystemPrompt() {
    - dimension：必须从固定维度中选取：${DIMENSIONS.join('、')}
    - polarity：必须从固定值中选取：${POLARITIES.join('、')}
    - evidence：必须从「原文」中逐字复制的连续片段，不允许改写、补字、用省略号或总结
+   - messageIndex：可选整数。你若能确定这段 evidence 出自哪一条消息，就填该条前面的 [#n] 编号（从 1 开始）；不确定就省略该字段，不要猜
    - confidence：0.0-1.0 的置信度
    - spontaneity：必须从固定值中选取：${SPONTANEITY.join('、')}
 3. 若没有任何符合要求的评价，返回 {"impressions": []}。
@@ -30,8 +31,11 @@ export function buildSystemPrompt() {
  */
 export function buildExtractionPrompt(window, { targetName }) {
   const messages = Array.isArray(window?.messages) ? window.messages : [];
-  // 用每条消息的 raw 拼接，保证 evidence 出处与传给校验器的 rawText 一致
-  const rawText = messages.map((m) => (m && typeof m.raw === 'string' ? m.raw : '')).join('\n');
+  // 用每条消息的 raw 拼接，保证 evidence 出处与传给校验器的 rawText 一致。
+  // ★ [#n] 只是提示词里的定位编号，不属于 raw，因此不会影响 evidence 的逐字校验。
+  const rawText = messages
+    .map((m, i) => `[#${i + 1}] ${m && typeof m.raw === 'string' ? m.raw : ''}`)
+    .join('\n');
 
   return `目标人物：${targetName}
 ${window.reason ? `候选原因：${window.reason}` : ''}
@@ -43,6 +47,7 @@ ${rawText}
 
 【要求】
 - evidence 必须是上面原文里逐字复制的连续片段，严禁改写、补字、省略。
+- 若你能确定 evidence 出自哪一条消息，请额外给出 messageIndex（即该条前面的 [#n] 编号）；不确定就省略，不要猜。
 - 若无私下评价，返回 {"impressions": []}。
 - 仅输出 JSON。`;
 }

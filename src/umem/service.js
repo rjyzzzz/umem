@@ -356,7 +356,13 @@ export class UnifiedMemory {
   } = {}) {
     const key = this._origin(originKey);
     const role = this._subjectRole(personId);
-    const src = ['ai', 'owner', 'system'].includes(source) ? source : 'ai';
+    // ★ 非法 source 必须报错，不能静默降级成 'ai'：
+    //   source 决定这条流水算不算 AI 的 24h 额度，也是审计里「谁改的」的唯一依据。
+    //   静默改写等于把调用方的错误悄悄洗成一条看似合法的记录。
+    const src = source ?? 'ai';
+    if (!['ai', 'owner', 'system'].includes(src)) {
+      throw httpError('source 必须是 ai / owner / system', 400);
+    }
 
     // ★ 开关是「运行期总闸」，必须拦住【写入】而不只是拦住显示。
     //   否则管理员关掉之后，值照样在背后被改 —— 开关就成了骗人的摆设。

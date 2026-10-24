@@ -17,14 +17,19 @@
  * @property {string} time
  * @property {string} text
  * @property {string} raw
+ * @property {number} ts   epoch ms（管线内部时间的唯一真相，禁止再解析 time 字符串）
+ * @property {string|number|null} messageId  原始消息 id（用于 evidenceRef 溯源）
  */
 
 /**
  * 把 epoch ms 格式化为 YYYY-MM-DD HH:MM:SS（本地时区）。
+ *
+ * ★ 只用于展示与提示词：管线内部的时间一律用 epoch ms 传递（Message.ts）。
+ *   本函数与 extract.js 的 parseTimeHint() 必须使用同一时区口径，否则往返会偏移。
  * @param {number} ts
  * @returns {string}
  */
-function formatTimestamp(ts) {
+export function formatTimestamp(ts) {
   const d = new Date(ts);
   const pad = (n) => String(n).padStart(2, '0');
   const YYYY = d.getFullYear();
@@ -100,6 +105,10 @@ export function recordsToMessages(records, { peer, selfName } = {}) {
         time: timeText,
         text,
         raw,
+        // ★ epoch 原样带下去：下游 saidAt 直接用它，不再「格式化→再解析」。
+        ts: r.ts,
+        // ★ 原始消息 id：extract 用它写 evidenceRef，做到「证据→具体哪条消息」可复算。
+        messageId: r.messageId ?? null,
       };
     });
 

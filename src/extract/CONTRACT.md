@@ -232,6 +232,13 @@ export async function extractImpressions(messages, opts) -> ExtractResult
   repaired: number,        // evidence 被修复过的条数
   stored: number[],        // 入库返回的 id
   errors: string[],        // LLM 调用异常等
+  // ★ 归属无法安全确定的条目：不落库，交给人/上游确认
+  needsConfirmation: Array<{
+    impression: object,
+    evidence: string,
+    reason: 'ambiguous-owner' | 'cross-message-evidence' | 'empty-evidence',
+    candidates: Array<{index:number|null, messageId:string|number|null, speaker:string|null}>,
+  }>,
 }
 ```
 
@@ -243,7 +250,13 @@ messages
   → 每条印象：
       ① 字段校验（dimension ∈ 8 项、polarity ∈ 4 项、statement 非空）
       ② verifyEvidence(evidence, 窗口原文)   ★ 不通过 → 进 rejected，**不入库**
-      ③ 若给了 store：先确认 sourcePeer 已登记，再 addImpression()
+      ③ 归属解析 resolveOwner()：
+           - 唯一命中 → 该消息的 speaker 即来源
+           - 多条消息都含同一片段 → 只有当模型给的 messageIndex 指向的消息
+             确实在候选集里（= 用 evidence 验证过这个 id）才采信；否则进 needsConfirmation
+           - 一条都不命中（证据跨了两条消息的拼接边界）→ 进 needsConfirmation
+      ④ 若给了 store：先确认来源已登记，再 addImpression()，
+         evidenceRef 优先用原始 messageId，saidAt 优先用 Message.ts（epoch）
   → 汇总 ExtractResult
 ```
 
@@ -251,6 +264,12 @@ messages
 - **单个窗口失败不能中断整体**（try/catch 包住每个窗口，错误进 `errors`）
 - **被拒的条目必须带原因返回**，不能静默丢弃
 - `evidence` 入库时用**修复后的真实切片**
+- **重复片段绝不静默归属**：多条消息都包含同一 evidence 时，取「第一条」是错误行为；
+  必须走 `needsConfirmation` 或由可验证的 `messageIndex` 定夺
+- **模型给的 `messageIndex` 不可直接信任**：必须验证该条消息确实包含这段 evidence，
+  验证不过就当作没给
+- **时间只用 epoch**：`Message.ts` 是唯一真相；`parseTimeHint()` 只用于没有 ts 的历史数据，
+  且时区口径必须与 `collect/convert.js` 的 `formatTimestamp()` 一致（本地时区）
 - 不做任何网络请求（除 `llm`）
 
 ---

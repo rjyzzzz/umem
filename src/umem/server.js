@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, resolve, basename } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { UnifiedMemory } from './service.js';
 import { migrateFromSocialV2 } from './migrate.js';
 
@@ -22,6 +22,21 @@ function loadOrCreateToken(tokenPath) {
   const token = randomBytes(32).toString('base64url');
   writeFileSync(tokenPath, token, { mode: 0o600 });
   return token;
+}
+
+/**
+ * 定长比较两个 token。
+ *
+ * 为什么要摘要后再比：直接 `a === b` 会在第一个不同字符处短路，
+ * 让本机进程可以通过响应时间逐字节猜 token。先各自 SHA-256 成定长再 timingSafeEqual，
+ * 既消除长度差异，也消除前缀差异。
+ */
+function tokenMatches(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
+  if (provided === '' || expected === '') return false;
+  const a = createHash('sha256').update(provided).digest();
+  const b = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(a, b);
 }
 
 // 统一 JSON 响应
@@ -82,20 +97,19 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity }) {
     const path = url.pathname;
 
     try {
-      // 健康检查，免鉴权
+      // ── 健康检查（免鉴权）──────────────────────────────────────────
+      // ★ 只回答「活着吗」和版本号。
+      //   以前这里返回 stats（记忆条数、按 kind 分布）与好感度分布，等于告诉本机任何进程
+      //   「哪个会话有多少人、关系温度怎么分布」—— 这些是业务情报，不是健康状态。
+      //   要看统计请走鉴权的 /api/stats。
       if (req.method === 'GET' && path === '/health') {
-        const stats = svc.stats();
-        // ★ /health 免鉴权，所以【不能】带上 switches：
-        //   那会告诉本机任何进程「哪个群/哪个人被管理员单独关掉了好感度」。
-        //   只给计数与分布，够用来做健康检查了。
-        const { switches, ...affPublic } = svc.affinityStats();
-        return sendJson(res, 200, { ok: true, version: VERSION, stats, affinity: affPublic });
+        return sendJson(res, 200, { ok: true, version: VERSION });
       }
 
       // 鉴权
       const authHeader = req.headers.authorization || '';
       const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      if (provided !== token) {
+      if (!tokenMatches(provided, token)) {
         return sendJson(res, 403, { ok: false, error: '鉴权失败' });
       }
 

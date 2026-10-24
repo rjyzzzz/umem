@@ -101,6 +101,9 @@ export async function extractImpressions(
     repaired: 0,
     stored: [],
     errors: [],
+    // ★ 归属无法安全确定的条目：不落库，交给人/上游确认（绝不静默归给第一个人）。
+    //   每条形如 { impression, evidence, reason, candidates:[{index,messageId,speaker}] }
+    needsConfirmation: [],
   };
 
   // 1. 选出候选窗口
@@ -171,9 +174,30 @@ export async function extractImpressions(
         const fixedEvidence = ev.evidence;
 
         // 4.5 ★ 解析这条印象的来源（谁说的）
-        //     做法：找出 evidence 落在窗口里的哪条消息上，取该消息的 speaker。
-        //     取不到 speaker 时回退到调用方给的 sourcePeer。
-        const owner = locateOwner(window.messages, fixedEvidence);
+        //     只在「唯一命中」或「模型给的 messageIndex 能被证据验证」时才归属；
+        //     多条消息都包含同一片段 → 拒绝自动归属，进 needsConfirmation。
+        //     旧实现取「第一条包含 evidence 的消息」，两人说过同一句话时会静默归错人。
+        const ownerInfo = resolveOwner(window.messages, fixedEvidence, imp.messageIndex);
+        if (!ownerInfo.owner) {
+          result.needsConfirmation.push({
+            impression: imp,
+            evidence: fixedEvidence,
+            reason: ownerInfo.reason,
+            candidates: (ownerInfo.candidates || []).map((m) => ({
+              index: m.index ?? null,
+              messageId: m.messageId ?? null,
+              speaker: m.speaker ?? null,
+            })),
+          });
+          continue;
+        }
+
+        const owner = ownerInfo.owner;
+        // evidenceRef：优先用原始消息 id（采集记录里已有），否则退化为「会话#序号」。
+        const evidenceRef = owner.messageId != null
+          ? String(owner.messageId)
+          : `${sourcePeer ?? 'unknown'}#${owner.index ?? '?'}`;
+
         let peerForThis = sourcePeer;
         if (owner && owner.speaker) {
           peerForThis = typeof peerResolver === 'function'
@@ -201,10 +225,15 @@ export async function extractImpressions(
                 dimension: imp.dimension,
                 polarity: imp.polarity,
                 evidence: fixedEvidence,
+                evidenceRef,
                 context,
                 spontaneity: imp.spontaneity,
                 confidence: imp.confidence,
-                saidAt: owner && owner.time ? parseTimeHint(owner.time) : null,
+                // ★ 时间一律优先用 epoch（convert.js 已把记录的 ts 带下来）；
+                //   只有没有 ts 的历史消息才回退解析展示用时间串（解析口径见 parseTimeHint）。
+                saidAt: Number.isFinite(owner.ts)
+                  ? owner.ts
+                  : (owner.time ? parseTimeHint(owner.time) : null),
               },
               rawText,
             );
@@ -230,40 +259,96 @@ export async function extractImpressions(
 }
 
 /**
- * 找出 evidence 落在窗口里的哪条消息上，返回该消息对象。
+ * 找出 evidence 落在窗口里的【全部】消息。
  *
- * 为什么需要它：印象必须归属到**真正说这句话的人**。
- * 若整批消息统一记成同一个来源，「独立来源人数」这个核心度量就废了。
+ * 匹配策略（从严到宽）：1) 消息 raw 包含 evidence；2) 消息 text 包含 evidence。
+ * 关键：两种都返回全部命中，绝不取第一条 —— 取第一条正是「重复片段归错人」的根因。
  *
- * 匹配策略（从严到宽）：
- *   1. 消息的 raw 包含 evidence
- *   2. 消息的 text 包含 evidence
- *   3. 都不中 → 返回 null（调用方回退到默认来源）
+ * @returns {{matches: object[], via: 'raw'|'text'|'none'}}
  */
-function locateOwner(messages, evidence) {
+function matchMessages(messages, evidence) {
+  const rawMatches = messages.filter(
+    (m) => m && typeof m.raw === 'string' && m.raw.includes(evidence)
+  );
+  if (rawMatches.length > 0) return { matches: rawMatches, via: 'raw' };
+
+  const textMatches = messages.filter(
+    (m) => m && typeof m.text === 'string' && m.text.includes(evidence)
+  );
+  if (textMatches.length > 0) return { matches: textMatches, via: 'text' };
+
+  return { matches: [], via: 'none' };
+}
+
+/**
+ * 解析 evidence 的归属消息。
+ *
+ * 规则（从严）：
+ * 1. 唯一命中 → 直接归属；
+ * 2. 多条命中 → 只有当模型给出了 messageIndex、且该消息确实在候选集里
+ *    （等于用 evidence 验证过这个 id）才据此定夺；否则拒绝自动归属；
+ * 3. 一条都不命中，但 evidence 已通过 verifyEvidence（说明它跨了两条消息的拼接边界）
+ *    → 拒绝自动归属，标记 cross-message-evidence。
+ *
+ * 为什么要验证 messageIndex：模型返回的 id 不可信，只有「该 id 的消息确实包含这段证据」
+ * 才算验证通过；验证不过就当作没给，绝不拿它硬套。
+ *
+ * @param {object[]} messages
+ * @param {string} evidence 已通过 verifyEvidence 的逐字片段
+ * @param {number|undefined} hintIndex 模型给的 1-based 消息序号
+ */
+export function resolveOwner(messages, evidence, hintIndex) {
   if (!Array.isArray(messages) || typeof evidence !== 'string' || evidence === '') {
-    return null;
+    return { owner: null, reason: 'empty-evidence', candidates: [] };
   }
-  for (const m of messages) {
-    if (!m) continue;
-    if (typeof m.raw === 'string' && m.raw.includes(evidence)) return m;
+
+  const { matches, via } = matchMessages(messages, evidence);
+
+  if (matches.length === 0) {
+    return { owner: null, reason: 'cross-message-evidence', candidates: [], via };
   }
-  for (const m of messages) {
-    if (!m) continue;
-    if (typeof m.text === 'string' && m.text.includes(evidence)) return m;
+
+  if (matches.length === 1) {
+    return { owner: matches[0], reason: 'ok', candidates: matches, via, verifiedBy: via };
   }
-  return null;
+
+  const hint = Number(hintIndex);
+  if (Number.isInteger(hint) && hint >= 1 && hint <= messages.length) {
+    const candidate = messages[hint - 1];
+    if (candidate && matches.includes(candidate)) {
+      return {
+        owner: candidate,
+        reason: 'ok',
+        candidates: matches,
+        via,
+        verifiedBy: 'messageIndex',
+      };
+    }
+  }
+
+  return { owner: null, reason: 'ambiguous-owner', candidates: matches, via };
 }
 
 /**
  * 把各种时间戳文本尽量转成 epoch ms；识别不了返回 null。
  * 支持 `YYYY-MM-DD HH:MM(:SS)` 与纯 `HH:MM(:SS)`（纯时间没有日期，无法定位到具体日期，返回 null）。
+ *
+ * ★ 时区口径必须与 collect/convert.js 的 formatTimestamp() 一致（本地时区）：
+ *   历史上这里用 Date.UTC()，而写入端按本地时区格式化，UTC+8 机器上会静默偏 8 小时。
+ *   新管线已不再走「格式化 → 解析」，此函数只用于没有 ts 的历史数据。
  */
-function parseTimeHint(timeText) {
+export function parseTimeHint(timeText) {
   if (typeof timeText !== 'string') return null;
   const m = timeText.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
   if (!m) return null;
   const [, y, mo, d, h, mi, s] = m;
-  const ms = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s ?? 0));
+  const ms = new Date(
+    Number(y),
+    Number(mo) - 1,
+    Number(d),
+    Number(h),
+    Number(mi),
+    Number(s ?? 0)
+  ).getTime();
   return Number.isFinite(ms) ? ms : null;
 }

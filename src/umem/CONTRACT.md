@@ -182,7 +182,7 @@ SQLite 读写层。`export class Store`，构造 `new Store({ dbPath, now })`。
 自动生成一个 32 字节 base64url 随机串（0600）。`/health` 免鉴权。
 
 端点（全部 JSON）：
-- `GET  /health` → `{ ok: true, version, stats }`
+- `GET  /health` → `{ ok: true, version }`（★ 免鉴权，只回存活与版本；统计走 `/api/stats`）
 - `GET  /api/person/:id`、`GET /api/persons`
 - `POST /api/person` `{ personId, display, role, accessLevel }`
 - `POST /api/person/grant` `{ personId, accessLevel, note }`
@@ -468,3 +468,38 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 - **不要把好感度上限存进表里**（要由 `person.role` 现算，理由见 §6.4）；
   **不要让 AI 传角色或上限**；**不要绕过 `affinity.js` 自己夹数值**
 - **不要把「开关」做成只挡显示**：开关必须拦住写入（§6.8）
+
+## 8. 信任边界与部署前提（第二批加固）
+
+本模块**只有一个信任根：`Authorization: Bearer <token>`**。token 代表「本机可信桥接进程」，
+服务只监听 `127.0.0.1`（`server.listen(port, '127.0.0.1')`），token 文件首次生成时写入 `0600`。
+
+因此 `as` / `actor` / `source` 这些调用方提交字段的**可信性完全来自 token 未泄露**这一前提：
+
+- `as`：以谁的身份读。桥接从真实消息判定，AI 拿不到这一层。
+- `actor`：审计里的发起人。
+- `source`：`ai | owner | system`，决定这条好感度流水算不算 AI 的 24h 额度。
+
+**本层刻意不做多租户/能力拆分**：在「单机单库 + 单桥接进程」的部署下，引入多 token 只会
+制造虚假的安全感，还会破坏桥接的既有调用。真正要做的是守住下面这些前提。
+
+已实施的加固：
+
+| 项 | 状态 |
+|---|---|
+| `/health` 只返回 `ok` / `version`，不再暴露记忆与好感度分布 | ✅ |
+| token 比较改为「SHA-256 定长 + `timingSafeEqual`」，消除前缀时序侧信道 | ✅ |
+| 非法 `source` 返回 400，不再静默降级成 `ai`（审计来源不可伪造性） | ✅ |
+| 空/空白 token 文件重新生成，避免 `'' === ''` 认证失效 | ✅ |
+| 响应与错误信息中不含 token | ✅ |
+
+**条件性风险（尚未发生，取决于部署方式）**：
+
+1. 把端口映射到公网、经隧道/反向代理暴露；
+2. 多进程/多个工具共享同一个 token 文件；
+3. token 被写进日志、备份、容器镜像或共享目录；
+4. 让 AI/模型能直接访问该端口（绕过桥接自行构造 `as=owner`、`source=system`）。
+
+以上任一成立，`as` / `actor` / `source` 就可以被伪造，必须先做能力拆分
+（只读 / 写入 / 管理三类 token）与独立管理密钥，再扩大暴露面。
+在「本机 loopback + token 未泄露」的现状下，这属于**理论风险**，不是已经发生的攻击。
