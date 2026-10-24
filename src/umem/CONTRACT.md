@@ -73,6 +73,45 @@
 
 另有好感度三张表 `affinity` / `affinity_log` / `affinity_switch`，见 §6。
 
+### 4.1 写入一致性（第一批修复）
+
+**事务边界**：`Store._tx()` 可重入（`_txDepth > 0` 时直接加入外层事务，不重复 `BEGIN`）。
+`Store.transaction(fn)` 是公开入口，service 层用它把「多个 store 调用 + 审计」包成一个原子操作。
+
+| 操作 | 原子范围 |
+|---|---|
+| `remember()` | 同标签顶替 UPDATE + 去重命中 UPDATE / INSERT + FTS 写入 + 审计 |
+| `forget()` | FTS 删除 + 主表删除（service 层连同 forget 审计） |
+| `purgeExpired()` | FTS 批量删除 + 主表批量删除 + purge 审计（无删除时不写审计） |
+| `updateMemory()` | 主表 UPDATE + FTS 重建 |
+
+任一步失败整组回滚：不留孤儿 FTS 行、不留「主表有但检索不到」的条目。
+
+**去重键（唯一真相）**
+
+- 应用层与数据库层统一使用 **`(kind, subject, text)`，并忽略 `status = 'deleted'`**。
+- 唯一索引：`uq_memory_kind_subject_text ON memory(kind, subject, text) WHERE status <> 'deleted'`。
+- 旧索引 `uq_memory_origin_kind_text(origin_key, kind, text)` **已废弃并删除**：它不含 `subject`，
+  会把「同一来源、同一正文、不同主体」错判成重复，导致应用层查不到 → `INSERT` → 撞约束 → 500。
+- `origin_key` 不参与去重：它是「这条记忆从哪听来的」，会随新会话刷新，不是身份。
+- `subject` 参与去重：同一句话关于不同的人，是两条不同的记忆。
+
+**重新写入语义**（命中已有行时）
+
+| 已有状态 | 行为 |
+|---|---|
+| `active` 且未过期 | 刷新 `updated_at` / 来源 / 敏感度（取 max，永不降级）；过期时间保持不变 |
+| `active` 但已过期 | 续期：有默认 TTL 的 kind（thought 48h / topic 14d）按 TTL 续；否则清空 `expires_at`，让它重新可见 |
+| `archived` | 重新激活（`status='active'`）——「重新写入 = 这条记忆重新出现」 |
+| `deleted` | **不复活**。查询与唯一索引都排除 deleted，因此会新建一行，旧行保持 `deleted` |
+
+调用方显式传了 `expiresAt` 时一律以调用方为准（含「清空过期时间」以外的一切覆盖）。
+
+**结构迁移**：`schema_migration` 表记录已执行迁移；`Store.init()` 在 exec schema 之后运行迁移，
+每条迁移整体在一个事务里，失败不记账（下次启动重试）。首个迁移 `2026-10-23-01-memory-dedup-key`
+负责「合并重复行 → 删除旧索引 → 建新索引」；合并时保留 id 最小行、敏感度取 max、任一行为 active 则 active、
+`created_at` 取最早、`updated_at` 取最晚、其余可空字段取「保留行优先，空则用其他行的值」。
+
 ## 5. 各文件职责
 
 ### `constants.js`（**已由我写死，不要重新生成**）

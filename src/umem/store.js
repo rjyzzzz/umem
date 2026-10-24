@@ -19,13 +19,138 @@ export class Store {
   constructor({ dbPath, now }) {
     this.db = new DatabaseSync(dbPath);
     this.now = now ?? (() => Date.now());
+    // 事务嵌套深度：>0 表示已在外层事务里，内层 _tx 直接加入，不再 BEGIN。
+    // node:sqlite 不支持嵌套 BEGIN（会报 "cannot start a transaction within a transaction"），
+    // 而 service 层需要把「store.remember + 审计」包进同一个事务，所以必须可重入。
+    this._txDepth = 0;
   }
 
   init() {
     const schemaUrl = new URL('./schema.sql', import.meta.url);
     const sql = readFileSync(schemaUrl, 'utf8');
     this.db.exec(sql);
+    this._runMigrations();
     return this;
+  }
+
+  /**
+   * 结构迁移。每次 init 都会调用，已执行的迁移按 schema_migration 里的 id 跳过。
+   *
+   * 约束：
+   * - 每条迁移整体在一个事务里，失败则整条回滚且不记账（下次启动重试）。
+   * - 只做「幂等可重入」的改数据动作：合并重复行本身按 id 分组，重复执行无副作用。
+   */
+  _runMigrations() {
+    const migrations = [
+      {
+        id: '2026-10-23-01-memory-dedup-key',
+        up: () => this._migrateMemoryDedupKey(),
+      },
+    ];
+
+    const applied = new Set(
+      this.db.prepare('SELECT id FROM schema_migration').all().map((row) => row.id)
+    );
+    for (const migration of migrations) {
+      if (applied.has(migration.id)) continue;
+      this._tx(() => {
+        migration.up();
+        this.db
+          .prepare('INSERT INTO schema_migration (id, applied_at) VALUES (?, ?)')
+          .run(migration.id, this._ts());
+      });
+    }
+  }
+
+  /**
+   * 迁移：把「应用层去重键」和「数据库唯一约束」统一到 (kind, subject, text)。
+   *
+   * 背景：旧唯一索引是 (origin_key, kind, text) WHERE origin_key IS NOT NULL，
+   * 而 remember() 按 (kind, subject, text) 去重。两者语义不一致的直接后果：
+   * 同一来源、同一正文、不同 subject 时应用层查不到 → INSERT → 撞唯一约束 → 500。
+   *
+   * 步骤：
+   * 1. 合并 (kind, subject, text) 相同的行（历史库可能因旧索引/直接 SQL 出现重复）；
+   * 2. 删掉旧索引；
+   * 3. 建新唯一索引（排除软删除行，与 remember() 的 status != 'deleted' 对齐）。
+   *
+   * 合并规则（保守，不丢信息）：保留 id 最小的一行；sensitivity 取最大；
+   * 只要有一行是 active，合并结果就是 active；created_at 取最早、updated_at 取最晚；
+   * expires_at / last_used_at / origin_* / evidence* / extra 取「保留行优先，空则用其他行的值」。
+   */
+  _migrateMemoryDedupKey() {
+    const groups = new Map();
+    const rows = this.db
+      .prepare("SELECT * FROM memory WHERE status <> 'deleted' ORDER BY id ASC")
+      .all();
+    for (const row of rows) {
+      const key = JSON.stringify([row.kind, row.subject, row.text]);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    }
+
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const [keep, ...rest] = group;
+
+      let sensitivity = keep.sensitivity;
+      let status = keep.status;
+      let createdAt = keep.created_at;
+      let updatedAt = keep.updated_at;
+      let expiresAt = keep.expires_at;
+      let lastUsedAt = keep.last_used_at;
+      for (const row of rest) {
+        sensitivity = Math.max(sensitivity, row.sensitivity);
+        if (row.status === 'active') status = 'active';
+        createdAt = Math.min(createdAt, row.created_at);
+        updatedAt = Math.max(updatedAt, row.updated_at);
+        if (expiresAt == null) expiresAt = row.expires_at;
+        if (lastUsedAt == null) lastUsedAt = row.last_used_at;
+      }
+
+      const pick = (col) => keep[col] ?? rest.find((row) => row[col] != null)?.[col] ?? null;
+
+      this.db
+        .prepare(
+          `UPDATE memory
+              SET sensitivity = ?, status = ?, created_at = ?, updated_at = ?,
+                  expires_at = ?, last_used_at = ?,
+                  origin_key = ?, origin_kind = ?, evidence = ?, evidence_ref = ?, extra = ?
+            WHERE id = ?`
+        )
+        .run(
+          sensitivity,
+          status,
+          createdAt,
+          updatedAt,
+          expiresAt,
+          lastUsedAt,
+          pick('origin_key'),
+          pick('origin_kind'),
+          pick('evidence'),
+          pick('evidence_ref'),
+          pick('extra'),
+          keep.id
+        );
+
+      for (const row of rest) {
+        this.db.prepare('DELETE FROM memory_fts WHERE rowid = ?').run(row.id);
+        this.db.prepare('DELETE FROM memory WHERE id = ?').run(row.id);
+      }
+
+      // 保留行的索引可能因为历史写入失败而缺失/过期，这里按最终正文重建一次。
+      this.db.prepare('DELETE FROM memory_fts WHERE rowid = ?').run(keep.id);
+      const tokens = tokenize(keep.text ?? '');
+      this.db
+        .prepare('INSERT INTO memory_fts(rowid, text_tokens) VALUES (?, ?)')
+        .run(keep.id, tokens);
+    }
+
+    this.db.exec('DROP INDEX IF EXISTS uq_memory_origin_kind_text');
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_kind_subject_text
+         ON memory(kind, subject, text) WHERE status <> 'deleted'`
+    );
   }
 
   close() {
@@ -125,106 +250,152 @@ export class Store {
 
     // ★ 语义去重（upsert）：同 (kind, subject, text) 视为【同一条记忆】，无论来自哪个会话。
     //
-    //   为什么必须有：唯一索引是 `(origin_key, kind, text)`，而「同一条记忆从不同会话
-    //   写进来」时 origin_key 不同 —— 索引根本拦不住。实测一条印象因此堆成了 4 份
-    //   （分别来自 private:2673385107 / private:2598382204 / group:580750290 / group:838486105）。
+    //   为什么按这个键：同一条记忆会从多个会话写进来（私聊/群聊），只按来源去重会堆成多份
+    //   （实测一条印象堆了 4 份，来自 2 个私聊 + 2 个群）。
+    //   为什么不含 origin_key：来源是「这条记忆从哪听来的」，会随新会话变化，
+    //   不是身份的一部分；subject 才是（这条记忆关于谁，不同主体的同一句话是两条记忆）。
     //
-    //   命中已有条目时：取【最高】敏感度（绝不降级，否则私聊内容会被降级成群里可见），
-    //   并刷新来源与时间，而不是新插一行。
+    //   ★ 这个键【必须】与唯一索引 uq_memory_kind_subject_text 完全一致：
+    //     索引是 (kind, subject, text) WHERE status <> 'deleted'（见 _migrateMemoryDedupKey）。
+    //     旧索引按 (origin_key, kind, text)，会出现「应用层查不到 → INSERT → 撞约束」的 500。
     const kindValue = kind ?? 'note';
     const subjectValue = subject ?? 'self';
+    const textValue = text ?? '';
 
     // ★ 默认过期（安全网）：thought/topic 这类"待办"如果调用方没给过期时间，就按 kind 给一个。
-    //   为什么必须有：实测 main 的库里躺着一条 181 小时前的「欠wsr一个笑话…下次唤醒先把这个补上」，
-    //   以及 8 条每日【群外状态】——全都 status=active、expires_at=NULL，于是【每轮唤醒都被注入】，
-    //   AI 每次都以为还没做，反复去补。显式传了 expiresAt 就尊重调用方。
+    //   为什么必须有：实测库里有 181 小时前、且 expires_at 为 NULL 的待办，
+    //   每轮唤醒都被注入，AI 反复去补。显式传了 expiresAt 就尊重调用方。
     const DEFAULT_TTL_MS = { thought: 48 * 60 * 60 * 1000, topic: 14 * 24 * 60 * 60 * 1000 };
     const ttlDefault = DEFAULT_TTL_MS[kindValue] ?? null;
 
-    // ★ 同标签话题「顶替」：形如「【群外状态】…」的每日状态更新会一天堆一条（实测堆了 8 条，
-    //   内容只是日期不同）。同一作者、同一开头标签【X】的旧话题，在新的一条写入时归档。
-    //   ★ 必须排除 text 完全相同的那条 —— 否则"重复写同一条"会先被归档、再被 upsert 命中，
-    //     结果留在 archived 状态里看不见了。
-    const tag = (String(text ?? '').match(/^【([^】]{1,12})】/) || [])[1];
-    if (kindValue === 'topic' && tag) {
-      this.db
+    // ★ 整个 remember 必须原子：同标签顶替、去重命中/插入、FTS 写入、审计，任一步失败都要回滚。
+    //   否则会出现「主表写了但检索不到」「索引写了但主表没有」这类不可恢复的不一致。
+    return this._tx(() => {
+      // ★ 同标签话题「顶替」：形如「【群外状态】…」的每日状态更新会一天堆一条。
+      //   同一作者、同一开头标签【X】的旧话题，在新的一条写入时归档。
+      //   ★ 必须排除 text 完全相同的那条 —— 否则"重复写同一条"会先被归档、再被 upsert 命中，
+      //     结果留在 archived 状态里看不见了。
+      const tag = (String(textValue).match(/^【([^】]{1,12})】/) || [])[1];
+      if (kindValue === 'topic' && tag) {
+        this.db
+          .prepare(
+            `UPDATE memory SET status = 'archived', updated_at = ?
+              WHERE kind = 'topic' AND author = ? AND status = 'active' AND text LIKE ? AND text != ?`
+          )
+          .run(ts, author, `【${tag}】%`, String(textValue));
+      }
+
+      // ★ 命中范围包含 archived 与已过期行：
+      //   - 若排除它们，新写入会撞唯一索引（索引不区分 active/archived）；
+      //   - 若命中后只改时间不改状态，就会出现「更新成功但永远看不见」的静默失败。
+      const existing = this.db
         .prepare(
-          `UPDATE memory SET status = 'archived', updated_at = ?
-            WHERE kind = 'topic' AND author = ? AND status = 'active' AND text LIKE ? AND text != ?`
+          'SELECT * FROM memory WHERE kind = ? AND subject = ? AND text = ? AND status != ? ORDER BY id LIMIT 1'
         )
-        .run(ts, author, `【${tag}】%`, String(text ?? ''));
-    }
+        .get(kindValue, subjectValue, textValue, 'deleted');
 
-    const existing = this.db
-      .prepare(
-        'SELECT * FROM memory WHERE kind = ? AND subject = ? AND text = ? AND status != ? LIMIT 1'
-      )
-      .get(kindValue, subjectValue, text, 'deleted');
+      if (existing) {
+        // 重新写入 = 这条记忆重新出现：
+        // - archived（被同标签顶替 / 手动归档）→ 重新激活；
+        // - 已过期 → 续期（有默认 TTL 的按 TTL 续；没有的则清空过期时间，让它重新可见）；
+        // - 仍在有效期内且调用方没给新时间 → 保留原过期时间，不擅自延长；
+        // - 调用方显式给了 expiresAt → 以调用方为准。
+        // 注意：deleted 不在此分支（查询已排除），所以「遗忘过的记忆」不会被这条路径复活。
+        const wasArchived = existing.status === 'archived';
+        const wasExpired =
+          existing.expires_at != null && Number(existing.expires_at) <= ts;
 
-    if (existing) {
+        let nextExpiresAt;
+        if (expiresAt != null) {
+          nextExpiresAt = toTimestamp(expiresAt);
+        } else if (existing.expires_at == null) {
+          nextExpiresAt = null;
+        } else if (wasExpired) {
+          nextExpiresAt = ttlDefault ? ts + ttlDefault : null;
+        } else {
+          nextExpiresAt = Number(existing.expires_at);
+        }
+
+        this.db
+          .prepare(
+            `UPDATE memory
+                SET sensitivity  = ?,
+                    origin_key   = COALESCE(?, origin_key),
+                    origin_kind  = COALESCE(?, origin_kind),
+                    status       = ?,
+                    expires_at   = ?,
+                    updated_at   = ?,
+                    last_used_at = ?
+              WHERE id = ?`
+          )
+          .run(
+            Math.max(Number(existing.sensitivity) || 0, s),
+            originKey ?? null,
+            originKind ?? null,
+            wasArchived ? 'active' : existing.status,
+            nextExpiresAt,
+            ts,
+            ts,
+            existing.id
+          );
+
+        this.audit({
+          actor: author ?? 'system',
+          action: 'remember',
+          target: String(existing.id),
+          detail: {
+            kind: kindValue,
+            updated: true,
+            reactivated: wasArchived,
+            renewed: wasExpired && nextExpiresAt != null,
+          },
+        });
+
+        return this.getMemory(existing.id);
+      }
+
+      const stmt = this.db.prepare(`
+        INSERT INTO memory (
+          kind, subject, author, text, sensitivity,
+          origin_key, origin_kind, evidence, evidence_ref, extra,
+          status, created_at, updated_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      stmt.run(
+        kindValue,
+        subjectValue,
+        author ?? 'system',
+        textValue,
+        s,
+        originKey ?? null,
+        originKind ?? null,
+        evidenceJson,
+        evidenceRef ?? null,
+        extraJson,
+        'active',
+        ts,
+        ts,
+        // 显式给的过期时间优先；没给就按 kind 的默认 TTL（见上面的 DEFAULT_TTL_MS 注释）
+        expiresAt != null ? toTimestamp(expiresAt) : (ttlDefault ? ts + ttlDefault : null)
+      );
+
+      const idRow = this.db.prepare('SELECT last_insert_rowid() AS id').get();
+      const id = idRow.id;
+
+      const tokens = tokenize(textValue);
       this.db
-        .prepare(
-          `UPDATE memory
-              SET sensitivity = ?,
-                  origin_key  = COALESCE(?, origin_key),
-                  origin_kind = COALESCE(?, origin_kind),
-                  updated_at  = ?,
-                  last_used_at = ?
-            WHERE id = ?`
-        )
-        .run(
-          Math.max(Number(existing.sensitivity) || 0, s),
-          originKey ?? null,
-          originKind ?? null,
-          ts,
-          ts,
-          existing.id
-        );
-      return this.getMemory(existing.id);
-    }
+        .prepare('INSERT INTO memory_fts(rowid, text_tokens) VALUES (?, ?)')
+        .run(id, tokens);
 
-    const stmt = this.db.prepare(`
-      INSERT INTO memory (
-        kind, subject, author, text, sensitivity,
-        origin_key, origin_kind, evidence, evidence_ref, extra,
-        status, created_at, updated_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run(
-      kind ?? 'note',
-      subject ?? 'self',
-      author ?? 'system',
-      text ?? '',
-      s,
-      originKey ?? null,
-      originKind ?? null,
-      evidenceJson,
-      evidenceRef ?? null,
-      extraJson,
-      'active',
-      ts,
-      ts,
-      // 显式给的过期时间优先；没给就按 kind 的默认 TTL（见上面的 DEFAULT_TTL_MS 注释）
-      expiresAt != null ? toTimestamp(expiresAt) : (ttlDefault ? ts + ttlDefault : null)
-    );
+      this.audit({
+        actor: author ?? 'system',
+        action: 'remember',
+        target: String(id),
+        detail: { kind: kindValue, updated: false },
+      });
 
-    const idRow = this.db.prepare('SELECT last_insert_rowid() AS id').get();
-    const id = idRow.id;
-
-    const tokens = tokenize(text ?? '');
-    const ftsStmt = this.db.prepare(
-      'INSERT INTO memory_fts(rowid, text_tokens) VALUES (?, ?)'
-    );
-    ftsStmt.run(id, tokens);
-
-    this.audit({
-      actor: author ?? 'system',
-      action: 'remember',
-      target: String(id),
-      detail: kind,
+      return this.getMemory(id);
     });
-
-    return this.getMemory(id);
   }
 
   getMemory(id) {
@@ -325,7 +496,13 @@ export class Store {
    * node:sqlite 没有 better-sqlite3 的 transaction() 助手，用 BEGIN/COMMIT/ROLLBACK。
    */
   _tx(fn) {
+    // 已在事务里：直接执行，加入外层事务。
+    // node:sqlite 不支持嵌套 BEGIN（会报 "cannot start a transaction within a transaction"），
+    // 而 service 层需要把「store.remember + 审计」包进同一个事务，所以这里必须可重入。
+    if (this._txDepth > 0) return fn();
+
     this.db.exec('BEGIN');
+    this._txDepth = 1;
     try {
       const result = fn();
       this.db.exec('COMMIT');
@@ -333,16 +510,24 @@ export class Store {
     } catch (error) {
       try { this.db.exec('ROLLBACK'); } catch { /* 回滚失败也不要盖住原始错误 */ }
       throw error;
+    } finally {
+      this._txDepth = 0;
     }
   }
 
-  forget(id) {
-    const ftsStmt = this.db.prepare('DELETE FROM memory_fts WHERE rowid = ?');
-    ftsStmt.run(id);
+  /** 公开事务入口：service 层用它把「多个 store 调用 + 审计」包成一个原子操作。 */
+  transaction(fn) {
+    return this._tx(fn);
+  }
 
-    const stmt = this.db.prepare('DELETE FROM memory WHERE id = ?');
-    const info = stmt.run(id);
-    return info.changes > 0;
+  forget(id) {
+    // 主表与 FTS 必须同生同灭：先删索引再删主表，任一步失败整体回滚。
+    // 反过来（先删主表）一旦索引删除失败，就会留下指向空洞的孤儿索引，污染检索结果。
+    return this._tx(() => {
+      this.db.prepare('DELETE FROM memory_fts WHERE rowid = ?').run(id);
+      const info = this.db.prepare('DELETE FROM memory WHERE id = ?').run(id);
+      return info.changes > 0;
+    });
   }
 
   listMemories({ kinds, subject, status, limit = 100 } = {}) {
@@ -487,26 +672,32 @@ export class Store {
 
   purgeExpired() {
     const ts = this._ts();
-    const select = this.db.prepare(
-      'SELECT id FROM memory WHERE expires_at IS NOT NULL AND expires_at <= ?'
-    );
-    const ids = select.all(ts).map((row) => row.id);
+    return this._tx(() => {
+      const ids = this.db
+        .prepare('SELECT id FROM memory WHERE expires_at IS NOT NULL AND expires_at <= ?')
+        .all(ts)
+        .map((row) => row.id);
 
-    if (ids.length === 0) {
-      return 0;
-    }
+      // 空列表直接返回：既不发 `IN ()` 这种语法错误，也不写无意义的审计噪音。
+      if (ids.length === 0) return 0;
 
-    const ftsStmt = this.db.prepare(
-      `DELETE FROM memory_fts WHERE rowid IN (${placeholders(ids.length)})`
-    );
-    ftsStmt.run(...ids);
+      this.db
+        .prepare(`DELETE FROM memory_fts WHERE rowid IN (${placeholders(ids.length)})`)
+        .run(...ids);
+      const info = this.db
+        .prepare(`DELETE FROM memory WHERE id IN (${placeholders(ids.length)})`)
+        .run(...ids);
 
-    const delStmt = this.db.prepare(
-      `DELETE FROM memory WHERE id IN (${placeholders(ids.length)})`
-    );
-    const info = delStmt.run(...ids);
+      // 审计与删除同一个事务：要么「删了且留痕」，要么都不发生。
+      this.audit({
+        actor: 'system',
+        action: 'purge',
+        target: null,
+        detail: { deleted: info.changes },
+      });
 
-    return info.changes;
+      return info.changes;
+    });
   }
 
   // ── 好感度 ──────────────────────────────────────────────────────

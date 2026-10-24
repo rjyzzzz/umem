@@ -6,6 +6,15 @@
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
+-- ── 结构迁移记账 ──────────────────────────────────────────────────
+-- 只增不改：每条迁移执行一次，记录 id 与时间。
+-- 为什么需要：schema.sql 里的 CREATE ... IF NOT EXISTS 只能「建新表/建新索引」，
+-- 无法表达「合并重复行 → 删旧索引 → 建新唯一索引」这类需要改数据的迁移。
+CREATE TABLE IF NOT EXISTS schema_migration (
+  id         TEXT PRIMARY KEY,
+  applied_at INTEGER NOT NULL
+);
+
 -- ── 人：身份与权限 ────────────────────────────────────────────────
 -- person_id 形如 'qq:1000000001' / 'name:某群友' / 'ai' / 'system'
 CREATE TABLE IF NOT EXISTS person (
@@ -48,9 +57,12 @@ CREATE INDEX IF NOT EXISTS idx_memory_author      ON memory(author);
 CREATE INDEX IF NOT EXISTS idx_memory_kind        ON memory(kind, status);
 CREATE INDEX IF NOT EXISTS idx_memory_origin      ON memory(origin_key);
 CREATE INDEX IF NOT EXISTS idx_memory_expires     ON memory(expires_at);
--- 幂等导入用：同一来源 + 同一种类 + 同一正文 视为同一条
-CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_origin_kind_text
-  ON memory(origin_key, kind, text) WHERE origin_key IS NOT NULL;
+-- ★ 唯一索引【不在这里定义】，由 store.js 的 _runMigrations() 创建：
+--   语义键是 (kind, subject, text) WHERE status <> 'deleted'，
+--   必须与 remember() 的去重查询完全一致，否则会出现
+--   「应用层查不到 → 直接 INSERT → 撞唯一约束」的 500。
+--   旧索引 uq_memory_origin_kind_text(origin_key, kind, text) 语义不同（不含 subject），
+--   由迁移在合并重复行之后删除；否则「同一来源、同一正文、不同 subject」会被错挡。
 
 -- ── 中文全文索引（contentless，数据由 memory 表管）──────────────
 -- ★ contentless_delete=1 必须加：默认 contentless 表不支持 DELETE，

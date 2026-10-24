@@ -166,17 +166,24 @@ export class UnifiedMemory {
     // C：作者若是没见过的 QQ 号，顺手建档为 stranger(0)
     this.ensurePerson(payload.author);
 
-    const mem = this.store.remember(payload);
+    // ★ 写入与审计必须同生同灭：记忆落库了但审计没写，事后无法追责；
+    //   审计写了但记忆没落库，审计就是假的。store.transaction 可重入，
+    //   remember() 内部自己的事务会安全地加入外层，不会重复 BEGIN。
+    const mem = this.store.transaction(() => {
+      const written = this.store.remember(payload);
 
-    this.store.audit({
-      actor: mem?.author ?? 'system',
-      action: 'write',
-      target: mem ? String(mem.id) : null,
-      detail: {
-        kind: payload.kind,
-        subject: payload.subject ?? 'self',
-        sensitivity: payload.sensitivity,
-      },
+      this.store.audit({
+        actor: written?.author ?? 'system',
+        action: 'write',
+        target: written ? String(written.id) : null,
+        detail: {
+          kind: payload.kind,
+          subject: payload.subject ?? 'self',
+          sensitivity: payload.sensitivity,
+        },
+      });
+
+      return written;
     });
 
     // ★ 返回形状必须与 recall() 一致（都是归一化后的驼峰形状）。
@@ -191,12 +198,16 @@ export class UnifiedMemory {
     if (!mem) throw httpError('记忆不存在', 404);
     if (!canRead(person, mem)) throw httpError('权限不足', 403);
 
-    this.store.forget(id);
-    this.store.audit({
-      actor: person.person_id || String(as),
-      action: 'forget',
-      target: String(id),
-      detail: { kind: mem.kind, sensitivity: mem.sensitivity },
+    // ★ 删除与审计同生同灭：删了却没留痕，事后无法追责；
+    //   留痕却没删掉，审计就是错的。
+    this.store.transaction(() => {
+      this.store.forget(id);
+      this.store.audit({
+        actor: person.person_id || String(as),
+        action: 'forget',
+        target: String(id),
+        detail: { kind: mem.kind, sensitivity: mem.sensitivity },
+      });
     });
 
     return { ok: true };
