@@ -4,6 +4,18 @@ import { dirname, resolve, basename } from 'node:path';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { UnifiedMemory } from './service.js';
 import { migrateFromSocialV2 } from './migrate.js';
+import {
+  LIMITS,
+  validateBool,
+  validateGrantInput,
+  validateIdentity,
+  validateInt,
+  validateLimit,
+  validateMemoryInput,
+  validatePersonInput,
+  validateString,
+  validateWorldBookInput,
+} from './validate.js';
 
 const VERSION = '1.0.0';
 
@@ -69,7 +81,7 @@ async function readBody(req) {
 }
 
 // 根据错误信息映射 HTTP 状态码
-function mapError(err) {
+export function mapError(err) {
   const msg = err?.message || String(err);
   // ★ 优先采纳抛出方【声明的 status】。
   //   原来只按消息文本正则猜状态码，导致 service 抛的 400（输入校验）、
@@ -77,6 +89,11 @@ function mapError(err) {
   const declared = Number(err?.status);
   if (Number.isFinite(declared) && declared >= 400 && declared < 600) {
     return { status: declared, message: msg };
+  }
+  // ★ 唯一约束冲突是客户端可纠正的（重复写入/并发），映射 409 而不是 500。
+  //   注意：只认这一种，其余 SQLite 异常仍是 500 —— 真正的内部故障不该被伪装成 4xx。
+  if (/UNIQUE constraint failed/i.test(msg)) {
+    return { status: 409, message: '记录已存在（唯一约束冲突）' };
   }
   if (/权限|permission|unauthorized|cannot/i.test(msg)) return { status: 403, message: msg };
   if (/not found|不存在|找不到|未找到/i.test(msg)) return { status: 404, message: msg };
@@ -125,63 +142,60 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity }) {
       }
 
       if (req.method === 'POST' && path === '/api/person') {
-        const body = await readBody(req);
-        if (!body.personId) return sendJson(res, 400, { ok: false, error: '缺少 personId' });
-        const person = svc.upsertPerson({
-          personId: body.personId,
-          display: body.display,
-          role: body.role,
-          accessLevel: body.accessLevel !== undefined ? Number(body.accessLevel) : undefined,
-        });
+        const input = validatePersonInput(await readBody(req));
+        const person = svc.upsertPerson(input);
         return sendJson(res, 200, { ok: true, person });
       }
 
       if (req.method === 'POST' && path === '/api/person/grant') {
-        const body = await readBody(req);
-        if (!body.personId) return sendJson(res, 400, { ok: false, error: '缺少 personId' });
-        if (body.accessLevel === undefined) return sendJson(res, 400, { ok: false, error: '缺少 accessLevel' });
-        const person = svc.grant(body.personId, Number(body.accessLevel), body.note);
+        const input = validateGrantInput(await readBody(req));
+        const person = svc.grant(input.personId, input.accessLevel, input.note);
         return sendJson(res, 200, { ok: true, person });
       }
 
       if (req.method === 'POST' && path === '/api/memory') {
-        const body = await readBody(req);
-        if (!body.text) return sendJson(res, 400, { ok: false, error: '缺少 text' });
-        const memory = svc.remember(body);
+        // ★ 集中在边界校验：类型、长度、枚举、JSON 大小全部在这里挡掉。
+        //   校验失败不产生任何写入（本层是纯函数，没碰数据库）。
+        const input = validateMemoryInput(await readBody(req));
+        const memory = svc.remember(input);
         return sendJson(res, 200, { ok: true, memory });
       }
 
       if (req.method === 'GET' && path === '/api/recall') {
-        const as = url.searchParams.get('as');
-        if (!as) return sendJson(res, 400, { ok: false, error: '缺少 as' });
-        const q = url.searchParams.get('q') || undefined;
+        const as = validateIdentity('as', url.searchParams.get('as'), { required: true });
+        const q = validateString('q', url.searchParams.get('q') || undefined, { max: LIMITS.TITLE });
         const kindsRaw = url.searchParams.get('kinds');
         const kinds = kindsRaw ? kindsRaw.split(',').filter(Boolean) : undefined;
-        const subject = url.searchParams.get('subject') || undefined;
-        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        const subject = validateString('subject', url.searchParams.get('subject') || undefined, {
+          max: LIMITS.ORIGIN_KEY,
+        });
+        const limit = validateLimit(url.searchParams.get('limit'));
         // weighted=1：按权重选（不是最新 N 条），perKind 可单独指定每个 kind 的条数
         const weighted = url.searchParams.get('weighted') === '1' || url.searchParams.get('weighted') === 'true';
         const perKindRaw = url.searchParams.get('perKind');
-        const perKind = perKindRaw !== null && perKindRaw !== '' ? Number(perKindRaw) : undefined;
+        const perKind = perKindRaw !== null && perKindRaw !== ''
+          ? validateInt('perKind', perKindRaw, { min: 1, max: LIMITS.LIMIT_MAX })
+          : undefined;
         const result = svc.recall({ as, query: q, kinds, subject, limit, weighted, perKind });
         return sendJson(res, 200, { ok: true, ...result });
       }
 
       if (req.method === 'GET' && path === '/api/about') {
-        const subject = url.searchParams.get('subject');
-        const as = url.searchParams.get('as');
-        if (!subject) return sendJson(res, 400, { ok: false, error: '缺少 subject' });
-        if (!as) return sendJson(res, 400, { ok: false, error: '缺少 as' });
-        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        const subject = validateString('subject', url.searchParams.get('subject'), {
+          required: true,
+          max: LIMITS.ORIGIN_KEY,
+        });
+        const as = validateIdentity('as', url.searchParams.get('as'), { required: true });
+        const limit = validateLimit(url.searchParams.get('limit'));
         const items = svc.about(subject, { as, limit });
         return sendJson(res, 200, { ok: true, items });
       }
 
       if (req.method === 'POST' && path === '/api/forget') {
         const body = await readBody(req);
-        if (!body.id) return sendJson(res, 400, { ok: false, error: '缺少 id' });
-        if (!body.as) return sendJson(res, 400, { ok: false, error: '缺少 as' });
-        svc.forget(body.id, { as: body.as });
+        const id = validateInt('id', body.id, { required: true, min: 1 });
+        const as = validateIdentity('as', body.as, { required: true });
+        svc.forget(id, { as });
         return sendJson(res, 200, { ok: true });
       }
 
@@ -275,12 +289,15 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity }) {
         }
 
         const result = svc.affinityAdjust({
-          originKey: body.originKey,
-          personId: body.personId,
+          originKey: validateString('originKey', body.originKey, {
+            required: true,
+            max: LIMITS.ORIGIN_KEY,
+          }),
+          personId: validateIdentity('personId', body.personId, { required: true }),
           delta,
           absolute,
-          reason: body.reason,
-          actor: body.actor,
+          reason: validateString('reason', body.reason, { max: LIMITS.NOTE }),
+          actor: validateIdentity('actor', body.actor),
           source: body.source,
         });
         return sendJson(res, 200, { ok: true, affinity: result });
@@ -302,15 +319,11 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity }) {
 
       if (req.method === 'POST' && path === '/api/affinity/switch') {
         const body = await readBody(req);
-        if (!body.scope) return sendJson(res, 400, { ok: false, error: '缺少 scope' });
-        if (typeof body.enabled !== 'boolean') {
-          return sendJson(res, 400, { ok: false, error: 'enabled 必须是布尔值' });
-        }
         const result = svc.affinitySetSwitch({
-          scope: body.scope,
-          enabled: body.enabled,
-          note: body.note,
-          actor: body.actor,
+          scope: validateString('scope', body.scope, { required: true, max: LIMITS.ORIGIN_KEY }),
+          enabled: validateBool('enabled', body.enabled, { required: true }),
+          note: validateString('note', body.note, { max: LIMITS.NOTE }),
+          actor: validateIdentity('actor', body.actor),
         });
         return sendJson(res, 200, { ok: true, switch: result });
       }
@@ -335,9 +348,8 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity }) {
       }
 
       if (req.method === 'POST' && path === '/api/worldbook/entry') {
-        const body = await readBody(req);
-        if (!body.id) return sendJson(res, 400, { ok: false, error: '缺少 id' });
-        const entry = svc.worldBookUpsert(body);
+        const input = validateWorldBookInput(await readBody(req));
+        const entry = svc.worldBookUpsert(input);
         return sendJson(res, 200, { ok: true, entry });
       }
 

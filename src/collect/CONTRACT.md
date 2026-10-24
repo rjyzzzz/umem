@@ -12,7 +12,7 @@
 |---|---|
 | OneBot HTTP | `http://127.0.0.1:3000`（`Authorization: Bearer <token>`） |
 | OneBot WS | `ws://127.0.0.1:3001/?access_token=<token>` |
-| token 来源 | `D:/dsh/qq-bridge/config.json` 的 `snowluma.accessToken` |
+| token 来源 | onebot 配置文件的 `snowluma.accessToken`（路径可配置，见 §7） |
 | 机器人自己 | `user_id=1540754935`, `nickname=大肥鱼` |
 | 群 | 2 个：`971947530`（华沙条约总部指挥基地）、`580750290`（神秘小房间） |
 | 好友 | 9 个（含 `2192326480` 凌蘭、`2673385107` rjyzzzz 等） |
@@ -194,14 +194,27 @@ node run.js peers                     # 列出可用群/好友
 node run.js stats                     # 显示 JSONL 里的记录统计
 ```
 
+**配置（CLI 参数 > 环境变量 > 默认相对路径）**：
+
+| 项 | CLI | 环境变量 | 默认 |
+|---|---|---|---|
+| onebot 配置 | `--configPath` / `--config` | `UMEM_CONFIG` | `qq-bridge/config.json` |
+| 消息 JSONL | `--logPath` | `UMEM_LOG` | `state/qq-messages.jsonl` |
+| 印象库 | `--dbPath` | `UMEM_DB` | `state/impressions.db` |
+| 报告目录 | `--reportDir` | `UMEM_REPORT_DIR` | `state` |
+| 机器人 QQ | `--selfId` | `UMEM_SELF_ID` | 从 `get_login_info` 取 |
+| 机器人昵称 | `--selfName` | `UMEM_SELF_NAME` | 从 `get_login_info` 取 |
+
 **要求**：
-- 配置文件路径：`D:/dsh/qq-bridge/config.json`（读 `snowluma.accessToken` 与 `snowluma.httpUrl/wsUrl`）
-- 消息落盘：`D:/dsh/微信桥接/state/qq-messages.jsonl`
+- 默认路径一律相对【当前工作目录】解析，启动时打印**绝对路径**；源码里不再写死 `D:/dsh/...`
+  （换机器 / 容器 / Linux 都能跑；要沿用旧路径就设环境变量）。
+- `collect` 启动时打印生效的 config / log / self 来源（**不含 token**）。
+- **拿不到机器人自身 QQ 号时必须报错退出**，不得回退到某个写死的默认身份
+  （否则 self 判定与印象来源会静默全错）。
 - `extract` 用 `../extract/extract.js` 的 `extractImpressions`，LLM 用 `../extract/llm.js` 的 `createOpenCodeLlm`
-- 印象库路径：`D:/dsh/微信桥接/state/impressions.db`（SQLite 文件）
-- 报告输出到 `--out`（默认 `D:/dsh/微信桥接/state/report-<peer>.md`）
+- 报告输出到 `--out`（默认 `<reportDir>/report-<peer>.md`）
 - **`collect` 期间要能 Ctrl+C 优雅退出**（关闭 WS 再退出）
-- 所有日志**不要打印消息正文全文**（隐私）；只打条数与会话名
+- 所有日志**不要打印消息正文全文**（隐私）；只打条数与会话名；也不打印 accessToken
 
 ---
 

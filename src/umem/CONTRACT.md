@@ -503,3 +503,30 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 以上任一成立，`as` / `actor` / `source` 就可以被伪造，必须先做能力拆分
 （只读 / 写入 / 管理三类 token）与独立管理密钥，再扩大暴露面。
 在「本机 loopback + token 未泄露」的现状下，这属于**理论风险**，不是已经发生的攻击。
+
+## 9. 输入校验与错误码（第三批）
+
+所有 HTTP 输入在 `server.js` 边界统一交给 `validate.js`（手写校验器，零依赖）处理：
+
+| 字段 | 规则 |
+|---|---|
+| `text` | 必填字符串，1 ~ 64 KiB |
+| `kind` | `topic/thought/impression/fact/event/note` |
+| `subject` | 字符串 ≤ 200，默认 `self` |
+| `author` / `as` / `actor` / `personId` | 字符串 ≤ 64，拒绝控制字符 |
+| `sensitivity` | 整数 0~3 |
+| `originKind` | `private/group/manual/imported` |
+| `evidence` | 字符串 ≤ 8 KiB（允许换行） |
+| `evidenceRef` | 字符串 ≤ 512 |
+| `extra` | 序列化后 ≤ 8 KiB |
+| `expiresAt` | epoch 毫秒或可解析日期 → 统一转 epoch |
+| `limit` | 整数 1~500 |
+| 世界书条目 | `id` 限 `[A-Za-z0-9_.:-]{1,64}`；`title` ≤ 200；`content` ≤ 64 KiB；关键词数组 ≤ 50 条 |
+
+错误码约定：
+
+- **400**：客户端输入错误（类型/长度/枚举/范围/JSON 大小），**校验失败不产生任何写入**；
+- **409**：明确的唯一约束冲突（`uq_memory_kind_subject_text`），不回显底层 SQL 细节；
+- **500**：真正的内部故障（磁盘、SQLite 损坏等）——**不得**被伪造成 4xx。
+
+未知字段在边界被丢弃，不会透传到存储层。

@@ -7,7 +7,16 @@ import https from 'node:https';
  * HTTP 调用走 Node 内置 http/https，WS 走 Node 22 内置的 global WebSocket。
  * 所有错误只暴露 action 与状态码，绝不打印 accessToken。
  */
-export function createOneBotClient({ httpUrl, wsUrl, accessToken }) {
+export function createOneBotClient({
+  httpUrl,
+  wsUrl,
+  accessToken,
+  // ★ 上游「半死」（TCP 通但不返回）时，没有超时的 Promise 会永远挂起，
+  //   采集循环静默卡死且不报错。默认 15s，可用参数覆盖（测试用更短的值）。
+  requestTimeoutMs = 15_000,
+  // ★ 响应体上限：不能只信 Content-Length（可以缺失或撒谎），必须累计实际字节数。
+  maxResponseBytes = 4 * 1024 * 1024,
+}) {
   const emitter = new EventEmitter();
   let ws = null;
   let running = false;
@@ -37,6 +46,20 @@ export function createOneBotClient({ httpUrl, wsUrl, accessToken }) {
       const body = JSON.stringify(params);
       const mod = pickModule(url);
 
+      let settled = false;
+      let timer = null;
+
+      const finish = (err, value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(value);
+      };
+
+      const tooLarge = (detail) =>
+        finish(new Error(`OneBot API ${action} 响应体过大（${detail}，上限 ${maxResponseBytes} 字节）`));
+
       const req = mod.request(
         url,
         {
@@ -48,24 +71,64 @@ export function createOneBotClient({ httpUrl, wsUrl, accessToken }) {
           },
         },
         (res) => {
+          // 先看响应头：明显超限就直接掐掉，不必把数据读进来
+          const declared = Number(res.headers['content-length']);
+          if (Number.isFinite(declared) && declared > maxResponseBytes) {
+            res.destroy();
+            req.destroy();
+            tooLarge(`Content-Length ${declared}`);
+            return;
+          }
+
           const chunks = [];
-          res.on('data', (chunk) => chunks.push(chunk));
+          let total = 0;
+
+          res.on('data', (chunk) => {
+            total += chunk.length;
+            if (total > maxResponseBytes) {
+              // 头里没写或写少了：累计到超限立刻销毁，避免内存被持续吃掉
+              res.destroy();
+              req.destroy();
+              tooLarge(`实际 ${total} 字节`);
+              return;
+            }
+            chunks.push(chunk);
+          });
+
+          res.on('error', (err) => {
+            finish(new Error(`OneBot API ${action} 响应流中断: ${err.message}`));
+          });
+
           res.on('end', () => {
+            if (settled) return;
             const text = Buffer.concat(chunks).toString('utf8');
             if (res.statusCode < 200 || res.statusCode >= 300) {
-              reject(new Error(`OneBot API ${action} failed with status ${res.statusCode}`));
+              finish(new Error(`OneBot API ${action} failed with status ${res.statusCode}`));
               return;
             }
             try {
-              resolve(JSON.parse(text));
-            } catch (err) {
-              reject(new Error(`OneBot API ${action} returned invalid JSON`));
+              finish(null, JSON.parse(text));
+            } catch {
+              finish(new Error(`OneBot API ${action} returned invalid JSON`));
             }
           });
         }
       );
 
-      req.on('error', (err) => reject(err));
+      req.on('error', (err) => {
+        // 超时是用 req.destroy() 触发的，此时真正的错误已由 timer 给出，这里不覆盖
+        finish(new Error(`OneBot API ${action} 请求失败: ${err.message}`));
+      });
+
+      // 整体超时：覆盖「连接 + 等待响应 + 读响应体」全过程。
+      // 只设 socket idle timeout 不够 —— 上游可以一直以极慢速度吐字节，永远不触发 idle。
+      timer = setTimeout(() => {
+        const err = new Error(`OneBot API ${action} 超时（超过 ${requestTimeoutMs}ms 无完整响应）`);
+        try { req.destroy(); } catch { /* 已结束 */ }
+        finish(err);
+      }, requestTimeoutMs);
+      timer.unref?.();
+
       req.write(body);
       req.end();
     });

@@ -10,14 +10,15 @@ import { createOpenCodeLlm } from '../extract/llm.js';
 import { extractImpressions } from '../extract/extract.js';
 import { ImpressionStore } from '../memory/index.js';
 
-const CONFIG_PATH = 'D:/dsh/qq-bridge/config.json';
-const LOG_PATH = 'D:/dsh/微信桥接/state/qq-messages.jsonl';
-const DB_PATH = 'D:/dsh/微信桥接/state/impressions.db';
+// ★ 默认路径不再写死 D:/dsh：一律相对【当前工作目录】解析。
+//   换机器 / 容器 / Linux 都能跑；要沿用旧路径就设置 UMEM_* 环境变量或对应 --flag。
+const DEFAULT_CONFIG_PATH = 'qq-bridge/config.json';
+const DEFAULT_LOG_PATH = 'state/qq-messages.jsonl';
+const DEFAULT_DB_PATH = 'state/impressions.db';
+const DEFAULT_REPORT_DIR = 'state';
 
 const DEFAULT_HTTP_URL = 'http://127.0.0.1:3000';
 const DEFAULT_WS_URL = 'ws://127.0.0.1:3001';
-const DEFAULT_SELF_ID = '1540754935';
-const DEFAULT_SELF_NAME = '大肥鱼';
 
 function ensureDir(filePath) {
   const dir = dirname(filePath);
@@ -26,25 +27,56 @@ function ensureDir(filePath) {
   }
 }
 
-function loadConfig() {
-  if (!existsSync(CONFIG_PATH)) return {};
+function loadConfig(configPath) {
+  if (!existsSync(configPath)) return {};
   try {
-    return JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+    return JSON.parse(readFileSync(configPath, 'utf8'));
   } catch {
     return {};
   }
 }
 
-function getClientOpts(config = loadConfig()) {
+function getClientOpts(config = {}, configPath = DEFAULT_CONFIG_PATH) {
   const snow = config?.snowluma ?? {};
   const accessToken = snow.accessToken;
   if (!accessToken) {
-    throw new Error(`配置文件中缺少 snowluma.accessToken：${CONFIG_PATH}`);
+    throw new Error(`配置文件中缺少 snowluma.accessToken：${configPath}`);
   }
   return {
     httpUrl: snow.httpUrl || DEFAULT_HTTP_URL,
     wsUrl: snow.wsUrl || DEFAULT_WS_URL,
     accessToken,
+  };
+}
+
+function fromEnv(env, key) {
+  const v = env?.[key];
+  return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
+}
+
+/**
+ * 解析采集/抽取相关路径与身份（优先级：CLI 参数 > 环境变量 > 默认相对路径）。
+ *
+ * 全部返回【绝对路径】，并在启动时打印，避免「以为写到了 A、其实写到了 B」。
+ * 环境变量：UMEM_CONFIG / UMEM_LOG / UMEM_DB / UMEM_REPORT_DIR / UMEM_SELF_ID / UMEM_SELF_NAME
+ */
+export function resolveCollectConfig(options = {}, env = process.env) {
+  const pick = (optionKeys, envKey, fallback) => {
+    for (const key of optionKeys) {
+      const v = options[key];
+      if (v !== undefined && v !== null && v !== '') return String(v);
+    }
+    return fromEnv(env, envKey) ?? fallback;
+  };
+  const abs = (p) => resolve(process.cwd(), p);
+
+  return {
+    configPath: abs(pick(['configPath', 'config'], 'UMEM_CONFIG', DEFAULT_CONFIG_PATH)),
+    logPath: abs(pick(['logPath'], 'UMEM_LOG', DEFAULT_LOG_PATH)),
+    dbPath: abs(pick(['dbPath'], 'UMEM_DB', DEFAULT_DB_PATH)),
+    reportDir: abs(pick(['reportDir'], 'UMEM_REPORT_DIR', DEFAULT_REPORT_DIR)),
+    selfId: pick(['selfId'], 'UMEM_SELF_ID', null),
+    selfName: pick(['selfName'], 'UMEM_SELF_NAME', null),
   };
 }
 
@@ -94,6 +126,15 @@ function printUsage() {
   node run.js extract --peer <peer> [--out <md>] [--target <名字>]
   node run.js peers
   node run.js stats
+  node run.js prune
+
+配置（CLI 参数 > 环境变量 > 默认相对路径）：
+  UMEM_CONFIG      onebot 配置      --config <path>     默认 qq-bridge/config.json
+  UMEM_LOG         消息 JSONL       --logPath <path>    默认 state/qq-messages.jsonl
+  UMEM_DB          印象库           --dbPath <path>     默认 state/impressions.db
+  UMEM_REPORT_DIR  报告目录         --reportDir <path>  默认 state
+  UMEM_SELF_ID     机器人 QQ 号     --selfId <qq>       默认从 OneBot get_login_info 取
+  UMEM_SELF_NAME   机器人昵称       --selfName <name>   默认从 OneBot get_login_info 取
 `.trim());
 }
 
@@ -105,19 +146,22 @@ function printUsage() {
  *   - SIGINT 时先 stop() 客户端再退出，避免 WS 异常。
  */
 export async function collectCmd(options = {}) {
-  const logPath = options.logPath ?? LOG_PATH;
+  const cfg = resolveCollectConfig(options);
+  const logPath = cfg.logPath;
   const minutes = Math.max(0.1, Number(options.minutes ?? 30));
   const onlySet = parseOnly(options.only);
 
   ensureDir(logPath);
 
   const client =
-    options.client ?? createOneBotClient(getClientOpts(loadConfig()));
+    options.client ??
+    createOneBotClient(getClientOpts(loadConfig(cfg.configPath), cfg.configPath));
 
   const groupMap = new Map();
   const friendMap = new Map();
-  let selfId = DEFAULT_SELF_ID;
-  let selfName = DEFAULT_SELF_NAME;
+  let selfId = cfg.selfId;
+  let selfName = cfg.selfName ?? null;
+  let selfSource = cfg.selfId ? 'env/cli' : 'onebot';
   let total = 0;
   const peerCounts = new Map();
 
@@ -182,14 +226,23 @@ export async function collectCmd(options = {}) {
   // 先拿元信息
   try {
     const selfInfo = await client.getSelfInfo();
-    if (selfInfo?.user_id != null) {
+    if (selfInfo?.user_id != null && !selfId) {
       selfId = String(selfInfo.user_id);
+      selfSource = 'onebot';
     }
-    if (selfInfo?.nickname) {
+    if (selfInfo?.nickname && !selfName) {
       selfName = selfInfo.nickname;
     }
-  } catch {
-    // 用默认值继续
+  } catch (err) {
+    console.warn(`[collect] 获取机器人自身信息失败：${err?.message ?? err}`);
+  }
+
+  // ★ 拿不到 self 身份时必须明确失败：
+  //   否则消息会被归到某个「默认机器人」，self 判定与印象归属全错，而且没人会发现。
+  if (!selfId) {
+    throw new Error(
+      '无法确定机器人自身 QQ 号：请设置 UMEM_SELF_ID，或确认 OneBot get_login_info 可用'
+    );
   }
 
   try {
@@ -218,9 +271,10 @@ export async function collectCmd(options = {}) {
   } else {
     console.log('[collect] 采集所有会话（可用 --only 限制）');
   }
-  console.log(
-    `[collect] 运行 ${minutes} 分钟，self=${selfId}(${selfName})，落盘 ${logPath}`
-  );
+  console.log(`[collect] 配置: config=${cfg.configPath}`);
+  console.log(`[collect] 日志: ${logPath}`);
+  console.log(`[collect] 自身: ${selfId}(${selfName ?? '未知昵称'}) 来源=${selfSource}`);
+  console.log(`[collect] 运行 ${minutes} 分钟`);
 
   await client.start();
 
@@ -264,8 +318,10 @@ export async function collectCmd(options = {}) {
  * 列出可用的群和好友。
  */
 export async function peersCmd(options = {}) {
+  const cfg = resolveCollectConfig(options);
   const client =
-    options.client ?? createOneBotClient(getClientOpts(loadConfig()));
+    options.client ??
+    createOneBotClient(getClientOpts(loadConfig(cfg.configPath), cfg.configPath));
 
   const self = await client.getSelfInfo().catch(() => ({}));
   console.log(`自己：${self.user_id ?? 'unknown'}(${self.nickname ?? 'unknown'})`);
@@ -288,7 +344,7 @@ export async function peersCmd(options = {}) {
  * 显示 JSONL 统计。
  */
 export async function statsCmd(options = {}) {
-  const logPath = options.logPath ?? LOG_PATH;
+  const logPath = resolveCollectConfig(options).logPath;
   const { records, badLines } = readMessages(logPath);
 
   const peerCounts = new Map();
@@ -322,11 +378,11 @@ export async function extractCmd(options = {}) {
     process.exit(1);
   }
 
-  const logPath = options.logPath ?? LOG_PATH;
-  const dbPath = options.dbPath ?? DB_PATH;
+  const cfg = resolveCollectConfig(options);
+  const logPath = cfg.logPath;
+  const dbPath = cfg.dbPath;
   const out =
-    options.out ??
-    `D:/dsh/微信桥接/state/report-${sanitizeFileName(peer)}.md`;
+    options.out ?? resolve(cfg.reportDir, `report-${sanitizeFileName(peer)}.md`);
 
   ensureDir(dbPath);
   ensureDir(out);
@@ -343,15 +399,23 @@ export async function extractCmd(options = {}) {
   const targetName = options.target ?? peerName;
 
   const selfRecord = filtered.find((r) => r.self === true);
-  const selfName = selfRecord?.senderName ?? DEFAULT_SELF_NAME;
+  // ★ 不再回退成某个写死的昵称：记录里没有 self、也没配 UMEM_SELF_NAME 时，
+  //   只把它当作「没有线索」，而不是错误地认定自己是别人。
+  const selfName = selfRecord?.senderName ?? cfg.selfName ?? null;
   // ★ 自己的 QQ 号也要算「自己的称呼」。
   //   实测 bug：OneBot 把群里的 @ 渲染成 `@<QQ号>`（不是昵称），
   //   所以只传昵称时，filter 的 mentionsSelf 永远匹配不到
   //   「@1540754935 你说呢」这类消息 ⇒ 群里 @ 机器人的评价会被整体漏掉。
   const selfId = selfRecord?.senderId
     ?? filtered.find((r) => r.selfId)?.selfId
-    ?? DEFAULT_SELF_ID;
-  const selfNames = [...new Set([selfName, String(selfId)])];
+    ?? cfg.selfId
+    ?? null;
+  if (!selfName && !selfId) {
+    console.warn(
+      '[extract] 未识别出机器人自身身份：filter 的 mentionsSelf 线索不可用（设置 UMEM_SELF_ID / UMEM_SELF_NAME 可修复）'
+    );
+  }
+  const selfNames = [...new Set([selfName, selfId != null ? String(selfId) : null].filter(Boolean))];
 
   const [{ messages, context }] = recordsToMessages(filtered, {
     peer,
@@ -402,7 +466,7 @@ async function main() {
       break;
     case 'prune':
       // 内部/手动命令：按默认 30 天清理
-      await pruneByAge(options.logPath ?? LOG_PATH);
+      await pruneByAge(resolveCollectConfig(options).logPath);
       break;
     default:
       printUsage();
