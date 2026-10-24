@@ -12,12 +12,12 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-async function setup({ preToken } = {}) {
+async function setup({ preToken, adminToken } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-srv-'));
   const dbPath = path.join(dir, 'umem.db');
   const tokenPath = path.join(dir, 'umem-token');
   if (preToken !== undefined) fs.writeFileSync(tokenPath, preToken);
-  const srv = startServer({ port: 0, dbPath, tokenPath, now: () => Date.now() });
+  const srv = startServer({ port: 0, dbPath, tokenPath, now: () => Date.now(), adminToken });
   await srv.ready;
   const token = fs.readFileSync(tokenPath, 'utf8').trim();
   return { dir, srv, token, base: `http://127.0.0.1:${srv.port}` };
@@ -106,6 +106,55 @@ test('空 token 文件会被重新生成（绝不出现空串 token）', async (
     assert.equal(ok.status, 200);
     const empty = await call(ctx.base, '/api/stats', { token: '' });
     assert.equal(empty.status, 403, '空 token 不得通过');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('配置管理令牌后：管理接口只认管理令牌，主令牌 403', async () => {
+  const admin = 'admin-token-for-test';
+  const ctx = await setup({ adminToken: admin });
+  try {
+    const denied = await call(ctx.base, '/api/person/grant', {
+      token: ctx.token,
+      method: 'POST',
+      body: { personId: 'qq:5', accessLevel: 2 },
+    });
+    assert.equal(denied.status, 403);
+    assert.match(denied.json.error, /管理令牌/);
+
+    const ok = await call(ctx.base, '/api/person/grant', {
+      token: admin,
+      method: 'POST',
+      body: { personId: 'qq:5', accessLevel: 2 },
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.person.access_level, 2);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('管理令牌同时也能访问普通接口', async () => {
+  const admin = 'admin-token-for-test';
+  const ctx = await setup({ adminToken: admin });
+  try {
+    const r = await call(ctx.base, '/api/stats', { token: admin });
+    assert.equal(r.status, 200);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('未配置管理令牌时保持单信任域（主令牌可授权，向后兼容）', async () => {
+  const ctx = await setup();
+  try {
+    const r = await call(ctx.base, '/api/person/grant', {
+      token: ctx.token,
+      method: 'POST',
+      body: { personId: 'qq:6', accessLevel: 1 },
+    });
+    assert.equal(r.status, 200);
   } finally {
     await teardown(ctx);
   }

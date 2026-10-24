@@ -50,22 +50,43 @@ function findKeyPath() {
 
 /**
  * 用 OpenCode Go 的后端；测试不用它，生产用它。
+ *
+ * 数据边界（部署硬化）：
+ * - `UMEM_LLM_ENABLED=0` → 直接抛错，不发送任何内容（离线/敏感环境用）。
+ * - `UMEM_LLM_MAX_INPUT_CHARS`（默认 100000）→ 单次发送上限；超限拒绝而不是截断，
+ *   因为截断会破坏 evidence 的逐字可溯源。
+ *
  * @param {object} [opts]
  * @param {string} [opts.model='deepseek-v4.1-flash']
  * @param {string} [opts.keyPath] 默认自动向上查找 .secrets/opencode-go.key
  * @param {number} [opts.timeoutMs=180000]
+ * @param {boolean} [opts.enabled] 默认取 UMEM_LLM_ENABLED（不等于 '0'/'false'）
+ * @param {number} [opts.maxInputChars] 默认取 UMEM_LLM_MAX_INPUT_CHARS
  * @returns {LlmFn}
  */
 export function createOpenCodeLlm({
   model = 'deepseek-v4.1-flash',
   keyPath = null,
   timeoutMs = 180000,
+  enabled = !['0', 'false', 'off'].includes(String(process.env.UMEM_LLM_ENABLED ?? '').toLowerCase()),
+  maxInputChars = Number(process.env.UMEM_LLM_MAX_INPUT_CHARS) > 0
+    ? Number(process.env.UMEM_LLM_MAX_INPUT_CHARS)
+    : 100_000,
 } = {}) {
   const resolvedKeyPath = keyPath ?? findKeyPath();
   const sessionId = makeSessionId();
   const endpoint = 'https://opencode.ai/zen/go/v1/chat/completions';
 
   return async function llm(prompt, { system }) {
+    if (!enabled) {
+      throw new Error('外部 LLM 已禁用（UMEM_LLM_ENABLED=0）：本次不发送任何聊天内容');
+    }
+    if (typeof prompt === 'string' && prompt.length > maxInputChars) {
+      throw new Error(
+        `候选窗口过大（${prompt.length} 字符 > 上限 ${maxInputChars}）：拒绝发送到外部模型`
+      );
+    }
+
     const key = await readFile(resolvedKeyPath, 'utf8').then((s) => s.trim());
     if (!key) {
       throw new Error(`OpenCode API key is empty: ${resolvedKeyPath}`);

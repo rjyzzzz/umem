@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, resolve, basename } from 'node:path';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { UnifiedMemory } from './service.js';
@@ -25,7 +25,10 @@ function loadOrCreateToken(tokenPath) {
     const existing = readFileSync(tokenPath, 'utf8').trim();
     // ★ 空 / 仅空白的 token 文件会让 `provided === token` 在缺 Authorization 头时
     //   恒成立（'' === ''）—— 认证完全失效。绝不返回空串，为空就重新生成。
-    if (existing) return existing;
+    if (existing) {
+      warnIfTokenTooPermissive(tokenPath);
+      return existing;
+    }
   }
   const dir = dirname(tokenPath);
   if (!existsSync(dir)) {
@@ -34,6 +37,26 @@ function loadOrCreateToken(tokenPath) {
   const token = randomBytes(32).toString('base64url');
   writeFileSync(tokenPath, token, { mode: 0o600 });
   return token;
+}
+
+/**
+ * 已有 token 文件不会重新创建，所以权限也要复核一次。
+ *
+ * Windows 下 mode 语义基本不生效（权限由 ACL 决定），因此只在 POSIX 上检查；
+ * 警告里只输出路径与权限位，绝不输出 token 本身。
+ */
+function warnIfTokenTooPermissive(tokenPath) {
+  if (process.platform === 'win32') return;
+  try {
+    const mode = statSync(tokenPath).mode & 0o777;
+    if ((mode & 0o077) !== 0) {
+      console.warn(
+        `[umem] 警告：token 文件权限过宽（${mode.toString(8)}）：${tokenPath}，建议 chmod 600`
+      );
+    }
+  } catch {
+    // 权限探测失败不影响启动
+  }
 }
 
 /**
@@ -101,13 +124,27 @@ export function mapError(err) {
   return { status: 500, message: msg };
 }
 
-export function startServer({ port = 3110, dbPath, tokenPath, now, affinity }) {
+export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adminToken } = {}) {
   const token = loadOrCreateToken(tokenPath);
+  // ★ 可选的管理令牌（UMEM_ADMIN_TOKEN）。
+  //   配置后：管理类接口（人员授权 / 社交库迁移 / 审计）必须用管理令牌；
+  //   不配置：保持「单信任域」，主令牌仍然通行 —— 不破坏现有桥接调用。
+  const resolvedAdminToken =
+    (typeof adminToken === 'string' && adminToken.trim()) ||
+    (typeof process.env.UMEM_ADMIN_TOKEN === 'string' && process.env.UMEM_ADMIN_TOKEN.trim()) ||
+    null;
+  // 只读+管理：这些接口只给运维/CLI 用，AI 的对话链路不需要。
+  const ADMIN_PATHS = new Set(['/api/person', '/api/person/grant', '/api/migrate/socialv2', '/api/audit']);
   const svc = new UnifiedMemory({ dbPath, now, affinity });
   // ★ 必须在这里建表。schema.sql 全是 IF NOT EXISTS，重复调用安全。
   //   漏了这步的话，指向全新 dbPath 起服务会全线 500（no such table: person）——
   //   生产一直没暴露，只因我总是先手动跑过 cli.js init。冒烟测试抓到的。
   svc.init();
+
+  // 没配管理令牌时明确告知：这是「单信任域」，管理接口与桥接同一个令牌。
+  if (!resolvedAdminToken) {
+    console.warn('[umem] 未配置 UMEM_ADMIN_TOKEN：管理接口沿用主令牌（单信任域，见 CONTRACT §8）。');
+  }
 
   async function handler(req, res) {
     const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
@@ -126,8 +163,13 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity }) {
       // 鉴权
       const authHeader = req.headers.authorization || '';
       const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      if (!tokenMatches(provided, token)) {
+      const isMainToken = tokenMatches(provided, token);
+      const isAdminToken = resolvedAdminToken ? tokenMatches(provided, resolvedAdminToken) : false;
+      if (!isMainToken && !isAdminToken) {
         return sendJson(res, 403, { ok: false, error: '鉴权失败' });
+      }
+      if (resolvedAdminToken && ADMIN_PATHS.has(path) && !isAdminToken) {
+        return sendJson(res, 403, { ok: false, error: '该接口需要管理令牌（UMEM_ADMIN_TOKEN）' });
       }
 
       if (req.method === 'GET' && path === '/api/persons') {

@@ -552,8 +552,11 @@ export class UnifiedMemory {
     const payload = { ...input, id };
 
     // ★ v2 字段目前只建了列、没有运行时语义：写入时必须明确拒绝，
-    //   而不是「保存成功但永不生效」。这样调用方立刻能发现，库里也不会留下假配置。
-    this._assertWorldBookV2Unsupported(payload);
+    //   而不是「保存成功但永不生效」。
+    //   ★ 例外：值与库里已存的完全相同（编辑其它字段时原样回传）时放行，
+    //     否则历史配置过 v2 的条目将永远无法再编辑。
+    const existing = this.store.getWorldBookEntry(id);
+    this._assertWorldBookV2Unsupported(payload, existing);
 
     if (payload.title !== undefined && typeof payload.title !== 'string') {
       throw httpError('title 必须是字符串', 400);
@@ -582,9 +585,9 @@ export class UnifiedMemory {
       }
     }
 
-    const existing = this.store.getWorldBookEntry(id);
+    const existingEntry = existing;
     // title / content 是 NOT NULL：新建时必须给全，更新时可以只给一部分。
-    if (!existing) {
+    if (!existingEntry) {
       if (!payload.title) throw httpError('新建条目必须给 title', 400);
       if (payload.content === undefined) throw httpError('新建条目必须给 content', 400);
     }
@@ -592,7 +595,7 @@ export class UnifiedMemory {
     const entry = this.store.upsertWorldBookEntry(payload);
     this.store.audit({
       actor: input.actor ?? 'system',
-      action: existing ? 'worldbook-update' : 'worldbook-create',
+      action: existingEntry ? 'worldbook-update' : 'worldbook-create',
       target: id,
       detail: { title: entry?.title ?? null, enabled: entry?.enabled ?? null },
     });
@@ -609,27 +612,42 @@ export class UnifiedMemory {
    * 这个检查放在 service 层（而不是只放 HTTP 层），是为了同时覆盖
    * HTTP、CLI 与内部调用三条路径。
    */
-  _assertWorldBookV2Unsupported(payload) {
+  _assertWorldBookV2Unsupported(payload, existing = null) {
     const problems = [];
-    if (payload.recursive === true) problems.push('recursive');
-    if (Number(payload.maxRecursiveDepth) > 0) problems.push('maxRecursiveDepth');
-    if (payload.exclusiveGroup != null && String(payload.exclusiveGroup).trim() !== '') {
+    const scopeOf = (value) => {
+      if (typeof value === 'string') {
+        try {
+          return JSON.parse(value);
+        } catch {
+          return null;
+        }
+      }
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+    };
+    const same = (incoming, stored) => JSON.stringify(incoming) === JSON.stringify(stored ?? null);
+
+    if (payload.recursive === true && existing?.recursive !== true) problems.push('recursive');
+    if (Number(payload.maxRecursiveDepth) > 0 && Number(existing?.maxRecursiveDepth) !== Number(payload.maxRecursiveDepth)) {
+      problems.push('maxRecursiveDepth');
+    }
+    const exclusive = String(payload.exclusiveGroup ?? '').trim();
+    if (exclusive !== '' && String(existing?.exclusiveGroup ?? '').trim() !== exclusive) {
       problems.push('exclusiveGroup');
     }
-    if (payload.allowMultipleInGroup === true) problems.push('allowMultipleInGroup');
-    if (Number(payload.cooldownTurns) > 0) problems.push('cooldownTurns');
-
-    let scope = payload.scope;
-    if (typeof scope === 'string') {
-      try {
-        scope = JSON.parse(scope);
-      } catch {
-        scope = null;
-      }
+    if (payload.allowMultipleInGroup === true && existing?.allowMultipleInGroup !== true) {
+      problems.push('allowMultipleInGroup');
     }
-    if (scope && typeof scope === 'object' && !Array.isArray(scope)) {
+    if (Number(payload.cooldownTurns) > 0 && Number(existing?.cooldownTurns) !== Number(payload.cooldownTurns)) {
+      problems.push('cooldownTurns');
+    }
+
+    const incomingScope = scopeOf(payload.scope);
+    if (incomingScope) {
+      const storedScope = scopeOf(existing?.scope) ?? {};
       for (const key of ['groups', 'speakerIds', 'blockGroups']) {
-        if (Array.isArray(scope[key]) && scope[key].length > 0) problems.push(`scope.${key}`);
+        if (Array.isArray(incomingScope[key]) && incomingScope[key].length > 0 && !same(incomingScope[key], storedScope[key])) {
+          problems.push(`scope.${key}`);
+        }
       }
     }
 

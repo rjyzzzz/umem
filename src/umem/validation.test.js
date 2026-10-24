@@ -284,6 +284,43 @@ test('v2 拒绝发生在 service 层：CLI / 内部调用同样被挡（不只 H
   }
 });
 
+test('世界书：历史 v2 条目可原样编辑，但不能把字段从默认改成非默认', () => {
+  const u = new UnifiedMemory({ dbPath: ':memory:' });
+  u.init();
+  try {
+    // 模拟旧版本已保存的 v2 条目（绕过 service 直接写，等价于历史数据）
+    u.store.upsertWorldBookEntry({
+      id: 'legacy',
+      title: '旧标题',
+      content: '旧内容',
+      recursive: true,
+      cooldownTurns: 2,
+    });
+
+    // 原样回传 v2 字段、只改标题 → 允许（否则历史条目永远无法编辑）
+    const updated = u.worldBookUpsert({
+      id: 'legacy',
+      title: '新标题',
+      content: '旧内容',
+      recursive: true,
+      cooldownTurns: 2,
+    });
+    assert.equal(updated.title, '新标题');
+
+    // 把冷却改成另一个非默认值 → 仍拒绝
+    assert.throws(
+      () => u.worldBookUpsert({ id: 'legacy', title: '再改', content: '旧内容', cooldownTurns: 5 }),
+      /cooldownTurns/
+    );
+
+    // 把 v2 字段清回默认 → 允许（清理不受限制）
+    const cleared = u.worldBookUpsert({ id: 'legacy', title: '再改', content: '旧内容', cooldownTurns: 0 });
+    assert.equal(cleared.cooldownTurns, 0);
+  } finally {
+    u.close();
+  }
+});
+
 test('SQLite 能力自检：临时探测表不残留', () => {
   const u = new UnifiedMemory({ dbPath: ':memory:' });
   u.init();
