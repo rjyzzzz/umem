@@ -190,7 +190,13 @@ export function verifyEvidence(evidence, rawText) -> Result
 /** 用 OpenCode Go 的后端；测试不用它，生产用它 */
 export function createOpenCodeLlm({
   model, keyPath, timeoutMs,
-  enabled,          // 默认取 UMEM_LLM_ENABLED（'0'/'false'/'off' = 完全禁用发送）
+  enabled,          // 默认取 UMEM_LLM_ENABLED；默认 false，只有 1/true/on 才开启
+  retentionPolicy,  // 开启时必填：{provider,endpointHost,retentionDays,trainingUse,approvedBy,policyId}
+  auditEgress,      // 函数（旧 JSONL/回调，仅发送前）或 {beginAttempt,finishAttempt}（SQLite）
+                    // 默认：UMEM_LLM_EGRESS_DB（SQLite 持久）> UMEM_LLM_EGRESS_LOG（JSONL）> 不审计
+                    // 开启外联时“不审计”会被拒绝（LLM_EGRESS_SINK_REQUIRED）
+  allowUnverifiedAudit, // 显式允许 JSONL/回调等非持久 sink，仅开发测试；
+                        // 默认取 UMEM_LLM_EGRESS_ALLOW_JSONL（默认 false）
   maxInputChars,    // 默认取 UMEM_LLM_MAX_INPUT_CHARS（默认 100000）
   maxResponseBytes, // 默认取 UMEM_LLM_MAX_RESPONSE_BYTES（默认 1 MiB）
   maxRetries = 2,
@@ -203,18 +209,51 @@ export function createStubLlm(responses) -> LlmFn
 ```
 
 **`createOpenCodeLlm` 要求**：
+- **默认关闭（`off`）**：未显式开启时不读 key、不建连接，直接抛 `LLM_DISABLED`。
+- **开启前提**：必须提供完整 `retentionPolicy`；缺失/非法在创建阶段就失败
+  （`LLM_RETENTION_POLICY_MISSING` / `LLM_RETENTION_POLICY_INVALID`）。
+- **endpoint 审批**：`new URL(endpoint).hostname` 必须与 `retentionPolicy.endpointHost` 精确匹配，
+  否则 `LLM_ENDPOINT_NOT_APPROVED`（创建与每次发送前都检查）。
+- **发送白名单**：请求体只有 `model / messages[role,content] / temperature`；
+  由 `src/shared/egress/index.js:buildLlmPayload()` 构造，调用方扩展字段不会出境。
+- **持久审计是开启前提（P8 fail-closed）**：`enabled` 为真时，如果没有任何可验证的
+  持久 llm_egress sink（至少 `UMEM_LLM_EGRESS_DB`，或调用方显式传入
+  `{beginAttempt,finishAttempt}` 持久 sink 对象），**创建客户端即失败**并返回稳定错误码
+  `LLM_EGRESS_SINK_REQUIRED`；0 次网络请求、不读 key。发送函数入口还有一次防御性检查。
+- **llm_egress 审计（发送前 + 结果回填）**：每次尝试发送前必须先成功写审计
+  `{policyId,policyHash,inputSha256,attempt,endpointHost}`；审计抛错则阻止发送
+  （`LLM_EGRESS_BLOCKED`），不记录正文。
+  - `UMEM_LLM_EGRESS_DB`：独立 SQLite 库（不是 umem 主库，不改 canonical schema）。
+    发送前 INSERT `outcome='attempt'`，发送结束 UPDATE 为
+    `success / failure / retry`，并写 `error_code / error_summary`（只写状态分类，不写供应商正文）；
+    INSERT 失败 → 0 次网络请求；结果 UPDATE 失败同样按 `LLM_EGRESS_BLOCKED` 中止。
+  - `UMEM_LLM_EGRESS_LOG`：JSONL，只在发送前追加一行；**不可验证**，仅开发测试可用，
+    必须同时显式设置 `UMEM_LLM_EGRESS_ALLOW_JSONL=1`，否则同样
+    `LLM_EGRESS_SINK_REQUIRED`。旧式函数回调同此限制。
+  - 测试断言：无持久审计创建失败且 0 请求；成功/重试/失败各产生对应行；
+    SQLite 文件不包含 prompt/system/响应正文。
 - 直接 `fetch` OpenCode Go 的 OpenAI 兼容端点（**不要 spawn 子进程**，沙箱下会 EPERM）
 - base: `https://opencode.ai/zen/go/v1/chat/completions`（可用 `UMEM_LLM_ENDPOINT` 覆盖）
-- 从 `keyPath`（默认 `<workspace>/.secrets/opencode-go.key`）读 key，**永远不要打印 key**
+- 从 `keyPath`（默认优先 `UMEM_LLM_KEY_FILE`，兼容 `OPENCODE_GO_KEY_FILE`，再查找
+  `<workspace>/.secrets/opencode-go.key`）读 key，**永远不要打印 key**
 - 带 `x-opencode-session` 与 `user-agent: dsh-agent/1.0` 头（合规要求）
 - **重试只针对可恢复错误**：429 / 5xx / 明确的网络错误（fetch 失败、连接重置、超时）。
   4xx（含 401/403）、非法 JSON、空 content、响应超限**一律不重试**，直接失败。
+- **no-egress 测试**：`tests/setup.mjs` 运行时拦截非 loopback host，`scripts/egress-guard.mjs`
+  静态扫描；`npm test` 不包含真实模型探针。
 - 重试次数 `maxRetries`（默认 2，即最多 3 次），指数退避
 - **响应体上限**：先看 `Content-Length`，再按实际累计字节数兜底（默认 1 MiB），超限拒绝解析
 - **输入上限**：`prompt.length > maxInputChars` 直接拒绝发送（不截断——截断会破坏 evidence 溯源）
 - 返回 `choices[0].message.content`；若该字段为空但有 `reasoning_content`，**抛错而不是拿 reasoning**（教训：kimi 系会把内容写进 reasoning，导致 JSON 解析失败）
 - 错误信息不得包含 key 或完整用户内容；HTTP 错误只给**状态码 + 响应字节数 + 重试信息**，
   **绝不回显供应商错误正文**（错误体可能包含用户 prompt / 聊天内容）。
+
+### 6.1 真实 LLM 探针（`_real_llm_test.mjs`）不是离线测试
+
+- 它会联网、把 `fixtures/sample-chat.txt` 的样本发送给外部模型并消耗额度；
+- **默认跳过**：直接执行时若未设置 `UMEM_REAL_LLM=1`，打印 skip 并以退出码 0 结束；
+- 常规测试只跑 `*.test.js`（`npm test` → `scripts/run-tests.mjs` 白名单），**不包含**该探针；
+- 需要真实模型验证时显式执行：`UMEM_REAL_LLM=1 npm run test:real-llm`。
 
 ---
 

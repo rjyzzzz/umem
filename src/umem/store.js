@@ -1,9 +1,11 @@
-import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { tokenize } from '../memory/tokenize.js';
-import { defaultSensitivity } from './constants.js';
 import { normalizeEntryRow, indexTextForEntry, buildFtsQuery } from './worldbook.js';
+import { effectiveSensitivity, maxSensitivity } from './domain/sensitivityPolicy.js';
+import { resolveNextExpiresAt, ttlForKind } from './domain/expires.js';
+import { DEDUPE_PREDICATE, uniqueIndexSql } from './domain/memoryKey.js';
+import { openDatabase, applyCanonicalSchema, assertSqliteCapabilities } from './storage/db.js';
+import { runInTransaction } from './storage/tx.js';
 
 function toTimestamp(value) {
   if (value instanceof Date) return value.getTime();
@@ -18,12 +20,10 @@ function placeholders(n) {
 
 export class Store {
   constructor({ dbPath, now }) {
-    this.db = new DatabaseSync(dbPath);
+    this.db = openDatabase(dbPath);
     this.now = now ?? (() => Date.now());
-    // 事务嵌套深度：>0 表示已在外层事务里，内层 _tx 直接加入，不再 BEGIN。
-    // node:sqlite 不支持嵌套 BEGIN（会报 "cannot start a transaction within a transaction"），
-    // 而 service 层需要把「store.remember + 审计」包进同一个事务，所以必须可重入。
-    this._txDepth = 0;
+    // 事务嵌套深度由 storage/tx.js 维护：>0 表示已在外层事务里，内层直接加入。
+    this._txState = { depth: 0 };
   }
 
   init() {
@@ -31,11 +31,115 @@ export class Store {
     //   schema 里的 FTS5 contentless_delete 在旧 SQLite 上会以晦涩的语法错误失败，
     //   这里提前给出「缺什么、要多少版本」的明确错误。
     this._checkSqliteCapabilities();
-    const schemaUrl = new URL('./schema.sql', import.meta.url);
-    const sql = readFileSync(schemaUrl, 'utf8');
-    this.db.exec(sql);
+    applyCanonicalSchema(this.db);
     this._runMigrations();
+    // ★ 迁移报告持久化在 migration_report 表里；启动时回填到内存，重启后仍可读。
+    this._loadMigrationReports();
     return this;
+  }
+
+  /**
+   * 从 migration_report 表回填最近一次报告到 `this.migrationReports`
+   * （按 migration_id 取最新一条）。重启后依然能读到上一轮结果。
+   */
+  _loadMigrationReports() {
+    this.migrationReports = {};
+    const rows = this.db
+      .prepare('SELECT * FROM migration_report ORDER BY id ASC')
+      .all();
+    for (const row of rows) {
+      this.migrationReports[row.migration_id] = this._mapMigrationReportRow(row);
+    }
+  }
+
+  _mapMigrationReportRow(row) {
+    const parse = (raw, fallback) => {
+      try {
+        return raw == null ? fallback : JSON.parse(raw);
+      } catch {
+        return fallback;
+      }
+    };
+    return {
+      id: row.id,
+      migrationId: row.migration_id,
+      runAt: row.run_at,
+      mergedGroups: row.merged_groups,
+      mergedRows: row.merged_rows,
+      conflicts: row.conflicts,
+      permanentSensitive: row.permanent_sensitive,
+      expiresPolicies: parse(row.expires_policies, {}),
+      groups: parse(row.detail, []),
+    };
+  }
+
+  /** 历史迁移/修复报告（持久化，按时间倒序）。 */
+  listMigrationReports(limit = 20) {
+    const cap = Math.max(1, Math.min(500, Number(limit) || 20));
+    return this.db
+      .prepare('SELECT * FROM migration_report ORDER BY id DESC LIMIT ?')
+      .all(cap)
+      .map((row) => this._mapMigrationReportRow(row));
+  }
+
+  /**
+   * 写一条迁移报告；与同 migration_id 的上一条结果完全相同时跳过（幂等）。
+   * @returns {object|null} 写入的行；被去重时返回 null
+   */
+  _persistMigrationReport({ migrationId, summary }) {
+    const groups = summary.groups ?? [];
+    const detail = JSON.stringify(groups);
+    const expiresPolicies = summary.expiresPolicies ?? {};
+    const signature = JSON.stringify([
+      migrationId,
+      summary.mergedGroups,
+      summary.mergedRows,
+      summary.conflicts,
+      summary.permanentSensitive,
+      expiresPolicies,
+      detail,
+    ]);
+
+    const last = this.db
+      .prepare('SELECT signature FROM migration_report WHERE migration_id = ? ORDER BY id DESC LIMIT 1')
+      .get(migrationId);
+    if (last && last.signature === signature) return null;
+
+    const runAt = this._ts();
+    const info = this.db
+      .prepare(
+        `INSERT INTO migration_report
+           (migration_id, run_at, merged_groups, merged_rows, conflicts,
+            permanent_sensitive, expires_policies, detail, signature)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        migrationId,
+        runAt,
+        summary.mergedGroups,
+        summary.mergedRows,
+        summary.conflicts,
+        summary.permanentSensitive,
+        JSON.stringify(expiresPolicies),
+        detail,
+        signature
+      );
+
+    const report = {
+      id: Number(info.lastInsertRowid),
+      migrationId,
+      runAt,
+      mergedGroups: summary.mergedGroups,
+      mergedRows: summary.mergedRows,
+      conflicts: summary.conflicts,
+      permanentSensitive: summary.permanentSensitive,
+      expiresPolicies,
+      groups,
+    };
+    // 同步内存视图：调用方无需区分「本轮刚写」与「重启后从表里回填」。
+    this.migrationReports = this.migrationReports ?? {};
+    this.migrationReports[migrationId] = report;
+    return report;
   }
 
   /**
@@ -43,27 +147,7 @@ export class Store {
    * 只用临时虚拟表探测，不触碰任何业务数据。
    */
   _checkSqliteCapabilities() {
-    const row = this.db.prepare('SELECT sqlite_version() AS v').get();
-    const version = String(row?.v ?? '');
-    const [major, minor] = version.split('.').map(Number);
-    if (
-      !Number.isFinite(major) ||
-      !Number.isFinite(minor) ||
-      major < 3 ||
-      (major === 3 && minor < 43)
-    ) {
-      throw new Error(
-        `SQLite ${version} 版本过低：需要 >= 3.43（FTS5 contentless_delete 才能真删索引）`
-      );
-    }
-    try {
-      this.db.exec(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.__umem_cap_probe USING fts5(x, content='', contentless_delete=1)"
-      );
-      this.db.exec('DROP TABLE IF EXISTS temp.__umem_cap_probe');
-    } catch (err) {
-      throw new Error(`SQLite 缺少 FTS5 contentless_delete 支持：${err?.message ?? err}`);
-    }
+    assertSqliteCapabilities(this.db);
   }
 
   /**
@@ -77,7 +161,7 @@ export class Store {
     const migrations = [
       {
         id: '2026-10-23-01-memory-dedup-key',
-        up: () => this._migrateMemoryDedupKey(),
+        up: () => this._migrateMemoryDedupKey({ migrationId: '2026-10-23-01-memory-dedup-key' }),
       },
       {
         // ★ 旧迁移缺陷修复：对「已经跑过 01」的库再执行一次合并扫描。
@@ -85,7 +169,7 @@ export class Store {
         //   02 会按新规则处理仍存在的重复行，并记录 expires 策略与冲突指纹。
         //   注意：01 阶段已经丢失的字段值无法自动恢复（见 README 升级说明）。
         id: '2026-10-24-02-merge-hardening',
-        up: () => this.repairMemoryDedup(),
+        up: () => this.repairMemoryDedup({ migrationId: '2026-10-24-02-merge-hardening' }),
       },
     ];
 
@@ -122,10 +206,15 @@ export class Store {
    * 只要有一行是 active，合并结果就是 active；created_at 取最早、updated_at 取最晚；
    * expires_at / last_used_at / origin_* / evidence* / extra 取「保留行优先，空则用其他行的值」。
    */
-  _migrateMemoryDedupKey() {
+  _migrateMemoryDedupKey(options = {}) {
+    // 可重入事务：迁移外层已有 _tx 时直接加入；CLI 直接调用时也能整体原子。
+    return this._tx(() => this._migrateMemoryDedupBody(options));
+  }
+
+  _migrateMemoryDedupBody({ migrationId = 'repair-dedup' } = {}) {
     const groups = new Map();
     const rows = this.db
-      .prepare("SELECT * FROM memory WHERE status <> 'deleted' ORDER BY id ASC")
+      .prepare(`SELECT * FROM memory WHERE ${DEDUPE_PREDICATE} ORDER BY id ASC`)
       .all();
     for (const row of rows) {
       const key = JSON.stringify([row.kind, row.subject, row.text]);
@@ -134,12 +223,15 @@ export class Store {
     }
 
     const summary = {
+      migrationId,
       groupsTotal: groups.size,
       mergedGroups: 0,
       mergedRows: 0,
       conflicts: 0,
       expiresPolicies: {},
       permanentSensitive: 0,
+      newPermanentSensitive: 0,
+      groups: [],
     };
 
     for (const group of groups.values()) {
@@ -311,43 +403,83 @@ export class Store {
         });
       }
 
+      // ★ 每个【实际发生】的合并组都留一条精简策略记录（即使没有字段冲突）。
+      //   这样 expiresPolicy 不再只存在于内存报告里，重启后仍可查。
+      summary.groups.push({
+        keptId: keep.id,
+        mergedIds,
+        expiresPolicy,
+        sensitivity,
+        status,
+        conflictFields: Object.keys(conflicts),
+      });
+
       summary.mergedGroups += 1;
       summary.mergedRows += rest.length;
     }
 
     // 敏感且「永久有效」的条目：不自动改数据（可能本来就无过期策略），
     // 但登记 id 供运维复核 —— 旧迁移可能把敏感记忆误合并成永久保留。
+    // ★ 审计去重：只登记「历史上从未登记过」的 id，重复 repair 不再追加相同的审计。
     const sensitive = this.db
       .prepare(
         "SELECT id FROM memory WHERE status = 'active' AND sensitivity >= 2 AND expires_at IS NULL LIMIT 50"
       )
       .all()
       .map((row) => row.id);
-    if (sensitive.length > 0) {
-      summary.permanentSensitive = sensitive.length;
-      this.audit({
-        actor: 'system',
-        action: 'migration-audit',
-        target: null,
-        detail: { kind: 'permanent-sensitive', count: sensitive.length, ids: sensitive },
-      });
-    }
+    summary.permanentSensitive = sensitive.length;
+    summary.newPermanentSensitive = this._recordPermanentSensitiveAudit(sensitive);
 
     this.db.exec('DROP INDEX IF EXISTS uq_memory_origin_kind_text');
-    this.db.exec(
-      `CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_kind_subject_text
-         ON memory(kind, subject, text) WHERE status <> 'deleted'`
-    );
+    this.db.exec(uniqueIndexSql());
+
+    // ★ 持久化迁移报告（与合并同一事务；结果完全相同则不重复写）。
+    const persisted = this._persistMigrationReport({ migrationId, summary });
+    summary.reportId = persisted ? persisted.id : null;
 
     return summary;
+  }
+
+  /**
+   * 只为「历史上没登记过」的敏感永久条目写审计，避免重复 repair 制造重复审计。
+   * @returns {number} 本次新登记的条目数
+   */
+  _recordPermanentSensitiveAudit(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) return 0;
+
+    const seen = new Set();
+    const rows = this.db
+      .prepare("SELECT detail FROM audit WHERE action = 'migration-audit' AND target IS NULL")
+      .all();
+    for (const row of rows) {
+      try {
+        const detail = JSON.parse(row.detail);
+        if (detail && detail.kind === 'permanent-sensitive' && Array.isArray(detail.ids)) {
+          for (const id of detail.ids) seen.add(Number(id));
+        }
+      } catch {
+        // 坏审计行忽略
+      }
+    }
+
+    const fresh = ids.filter((id) => !seen.has(Number(id)));
+    if (fresh.length === 0) return 0;
+
+    this.audit({
+      actor: 'system',
+      action: 'migration-audit',
+      target: null,
+      detail: { kind: 'permanent-sensitive', count: fresh.length, ids: fresh },
+    });
+    return fresh.length;
   }
 
   /**
    * 幂等的数据修复入口：按当前合并规则重扫重复行并重建索引。
    * 供 `2026-10-24-02-merge-hardening` 迁移与 CLI 修复命令共用。
    */
-  repairMemoryDedup() {
-    return this._migrateMemoryDedupKey();
+  repairMemoryDedup({ migrationId = 'cli-repair' } = {}) {
+    return this._migrateMemoryDedupKey({ migrationId });
   }
 
   close() {
@@ -437,10 +569,7 @@ export class Store {
     //   解构本身会丢掉这个区别，所以只能看原始对象上有没有这个键。
     const hasExpiresAt = Object.prototype.hasOwnProperty.call(input ?? {}, 'expiresAt');
     const ts = this._ts();
-    const s =
-      typeof sensitivity === 'number'
-        ? sensitivity
-        : (defaultSensitivity(originKind) ?? 0);
+    const s = effectiveSensitivity({ sensitivity, originKind });
 
     const extraJson = extra != null ? JSON.stringify(extra) : null;
     const evidenceJson =
@@ -467,8 +596,7 @@ export class Store {
     // ★ 默认过期（安全网）：thought/topic 这类"待办"如果调用方没给过期时间，就按 kind 给一个。
     //   为什么必须有：实测库里有 181 小时前、且 expires_at 为 NULL 的待办，
     //   每轮唤醒都被注入，AI 反复去补。显式传了 expiresAt 就尊重调用方。
-    const DEFAULT_TTL_MS = { thought: 48 * 60 * 60 * 1000, topic: 14 * 24 * 60 * 60 * 1000 };
-    const ttlDefault = DEFAULT_TTL_MS[kindValue] ?? null;
+    const ttlDefault = ttlForKind(kindValue);
 
     // ★ 整个 remember 必须原子：同标签顶替、去重命中/插入、FTS 写入、审计，任一步失败都要回滚。
     //   否则会出现「主表写了但检索不到」「索引写了但主表没有」这类不可恢复的不一致。
@@ -507,17 +635,15 @@ export class Store {
         const wasExpired =
           existing.expires_at != null && Number(existing.expires_at) <= ts;
 
-        let nextExpiresAt;
-        if (hasExpiresAt) {
-          // ★ 显式给值才算数：null = 明确清除过期时间；数字/日期 = 重新设定
-          nextExpiresAt = expiresAt == null ? null : toTimestamp(expiresAt);
-        } else if (existing.expires_at == null) {
-          nextExpiresAt = null;
-        } else if (wasExpired) {
-          nextExpiresAt = ttlDefault ? ts + ttlDefault : null;
-        } else {
-          nextExpiresAt = Number(existing.expires_at);
-        }
+        const nextExpiresAt = resolveNextExpiresAt({
+          hasExpiresAt,
+          expiresAt,
+          existingExpiresAt: existing.expires_at,
+          wasExpired,
+          ttlDefault,
+          now: ts,
+          toTimestamp,
+        });
 
         this.db
           .prepare(
@@ -532,7 +658,7 @@ export class Store {
               WHERE id = ?`
           )
           .run(
-            Math.max(Number(existing.sensitivity) || 0, s),
+            maxSensitivity(existing.sensitivity, s),
             originKey ?? null,
             originKind ?? null,
             wasArchived ? 'active' : existing.status,
@@ -613,6 +739,20 @@ export class Store {
     const stmt = this.db.prepare('SELECT * FROM memory WHERE id = ?');
     const row = stmt.get(id);
     return row ?? null;
+  }
+
+  /**
+   * 按应用层去重键 `(kind, subject, text)` 查一行（含 archived / 已过期，排除 deleted）。
+   *
+   * 为什么需要独立方法：replace 必须在写新行前判断「新正文是否已经是另一条记忆」，
+   * 否则 upsert 会命中旧行而不是新建，调用方看到的结果与预期不符。SQL 只留在 storage 层。
+   */
+  findMemoryByKey({ kind, subject, text }) {
+    return this.db
+      .prepare(
+        'SELECT * FROM memory WHERE kind = ? AND subject = ? AND text = ? AND status != ? ORDER BY id LIMIT 1'
+      )
+      .get(kind, subject, text, 'deleted') ?? null;
   }
 
   updateMemory(id, patch) {
@@ -707,23 +847,8 @@ export class Store {
    * node:sqlite 没有 better-sqlite3 的 transaction() 助手，用 BEGIN/COMMIT/ROLLBACK。
    */
   _tx(fn) {
-    // 已在事务里：直接执行，加入外层事务。
-    // node:sqlite 不支持嵌套 BEGIN（会报 "cannot start a transaction within a transaction"），
-    // 而 service 层需要把「store.remember + 审计」包进同一个事务，所以这里必须可重入。
-    if (this._txDepth > 0) return fn();
-
-    this.db.exec('BEGIN');
-    this._txDepth = 1;
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      try { this.db.exec('ROLLBACK'); } catch { /* 回滚失败也不要盖住原始错误 */ }
-      throw error;
-    } finally {
-      this._txDepth = 0;
-    }
+    // 唯一实现已搬到 storage/tx.js；这里只维护深度计数状态以兼容旧调用。
+    return runInTransaction(this.db, this._txState, fn);
   }
 
   /** 公开事务入口：service 层用它把「多个 store 调用 + 审计」包成一个原子操作。 */
@@ -1107,6 +1232,101 @@ export class Store {
   // ── 世界书（World Book）────────────────────────────────────────────
   // 本层只负责「读写 + FTS 索引维护」，不做匹配判定、不做预算裁剪 ——
   // 匹配规则的唯一实现在 worldbook.js（纯函数，可单测）。
+
+  /** worldbook_book 的 camelCase → snake_case 列名映射（book CRUD 用）。 */
+  static get WORLDBOOK_BOOK_COLUMNS() {
+    return {
+      id: 'id',
+      title: 'title',
+      description: 'description',
+      enabled: 'enabled',
+      priority: 'priority',
+      maxEntries: 'max_entries',
+      charBudget: 'char_budget',
+    };
+  }
+
+  _normalizeWorldBookBookRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      title: row.title ?? '',
+      description: row.description ?? '',
+      enabled: !!row.enabled,
+      priority: Number(row.priority) || 0,
+      maxEntries: row.max_entries === null || row.max_entries === undefined ? null : Number(row.max_entries),
+      charBudget: row.char_budget === null || row.char_budget === undefined ? null : Number(row.char_budget),
+      createdAt: row.created_at ?? null,
+      updatedAt: row.updated_at ?? null,
+    };
+  }
+
+  getWorldBookBook(id) {
+    const row = this.db.prepare('SELECT * FROM worldbook_book WHERE id = ?').get(String(id));
+    return this._normalizeWorldBookBookRow(row);
+  }
+
+  listWorldBookBooks({ includeDisabled = true, limit = 200 } = {}) {
+    const cap = Math.max(1, Math.min(500, Number(limit) || 200));
+    const where = includeDisabled ? '' : 'WHERE enabled = 1';
+    return this.db
+      .prepare(`SELECT * FROM worldbook_book ${where} ORDER BY priority DESC, updated_at DESC LIMIT ?`)
+      .all(cap)
+      .map((row) => this._normalizeWorldBookBookRow(row));
+  }
+
+  /** 新建/全量更新一本书。主表写入与审计由 service 统一编排。 */
+  upsertWorldBookBook(input = {}) {
+    const id = String(input.id ?? '').trim();
+    if (!id) throw new Error('世界书缺少 id');
+    const colMap = Store.WORLDBOOK_BOOK_COLUMNS;
+    const ts = this._ts();
+    const existing = this.db.prepare('SELECT * FROM worldbook_book WHERE id = ?').get(id);
+
+    const values = {};
+    for (const [key, col] of Object.entries(colMap)) {
+      if (input[key] === undefined) continue;
+      let value = input[key];
+      if (col === 'enabled') value = value ? 1 : 0;
+      else if (['priority', 'max_entries', 'char_budget'].includes(col)) {
+        value = value === null || value === '' ? null : Number(value) || 0;
+      } else {
+        value = String(value);
+      }
+      values[col] = value;
+    }
+
+    this._tx(() => {
+      if (!existing) {
+        const cols = Object.keys(values);
+        const placeholders = cols.map(() => '?').join(', ');
+        this.db
+          .prepare(
+            `INSERT INTO worldbook_book (${cols.join(', ')}, created_at, updated_at)
+             VALUES (${placeholders}, ?, ?)`
+          )
+          .run(...cols.map((col) => values[col]), ts, ts);
+      } else {
+        const cols = Object.keys(values);
+        const sets = cols.map((col) => `${col} = ?`).join(', ');
+        this.db
+          .prepare(`UPDATE worldbook_book SET ${sets}, updated_at = ? WHERE id = ?`)
+          .run(...cols.map((col) => values[col]), ts, id);
+      }
+    });
+
+    return this.getWorldBookBook(id);
+  }
+
+  /** 删除书：保留条目，只清掉 book_id（不连带销毁内容）。 */
+  deleteWorldBookBook(id) {
+    const key = String(id);
+    return this._tx(() => {
+      this.db.prepare('UPDATE worldbook_entry SET book_id = NULL WHERE book_id = ?').run(key);
+      const info = this.db.prepare('DELETE FROM worldbook_book WHERE id = ?').run(key);
+      return info.changes > 0;
+    });
+  }
 
   /** worldbook_entry 的 camelCase → snake_case 列名映射（upsert 用）。 */
   static get WORLDBOOK_COLUMNS() {

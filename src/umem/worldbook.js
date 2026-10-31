@@ -278,6 +278,7 @@ export function trimByBudget(activated, options = {}) {
   const kept = [];
   const dropped = [];
   let usedChars = 0;
+  const bookStats = new Map(); // bookId -> { count, chars }
 
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
@@ -292,11 +293,34 @@ export function trimByBudget(activated, options = {}) {
       dropped.push({ ...item, dropReason: 'char_budget' });
       continue;
     }
+
+    // 书级预算（P7/T5-4）：max_entries 与 char_budget 都按 book_id 分组累计。
+    const bookId = item?.entry?.bookId == null ? null : String(item.entry.bookId);
+    const bookBudget = bookId && options.bookBudgets ? options.bookBudgets.get(bookId) : null;
+    const stats = bookId ? (bookStats.get(bookId) ?? { count: 0, chars: 0 }) : null;
+    if (bookBudget) {
+      const bookMaxEntries = Number(bookBudget.maxEntries);
+      const bookMaxChars = Number(bookBudget.charBudget);
+      if (Number.isFinite(bookMaxEntries) && bookMaxEntries > 0 && stats.count >= bookMaxEntries) {
+        dropped.push({ ...item, dropReason: 'book_max_entries' });
+        continue;
+      }
+      if (Number.isFinite(bookMaxChars) && bookMaxChars > 0 && stats.chars + contentChars > bookMaxChars) {
+        dropped.push({ ...item, dropReason: 'book_char_budget' });
+        continue;
+      }
+    }
+
     if (Number.isFinite(maxChars) && maxChars > 0 && usedChars + contentChars > maxChars) {
       dropped.push({ ...item, dropReason: 'budget' });
       continue;
     }
     usedChars += contentChars;
+    if (stats) {
+      stats.count += 1;
+      stats.chars += contentChars;
+      bookStats.set(bookId, stats);
+    }
     kept.push(item);
   }
 

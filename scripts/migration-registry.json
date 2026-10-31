@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "scope": "src/umem/store.js current runtime migrations",
+  "migrations": [
+    {
+      "id": "2026-10-23-01-memory-dedup-key",
+      "dependsOn": [],
+      "tables": ["memory", "memory_fts", "audit"]
+    },
+    {
+      "id": "2026-10-24-02-merge-hardening",
+      "dependsOn": ["2026-10-23-01-memory-dedup-key"],
+      "tables": ["memory", "memory_fts", "audit", "migration_report"]
+    }
+  ]
+}

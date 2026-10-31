@@ -760,6 +760,132 @@ test('migrate：已过期但 active 的记录会续期，而不是被跳过', ()
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+// ── 8. Social-v2 整体事务 / 审计幂等 / 持久报告 ────────────────
+
+test('migrate：整体事务——中途失败回滚 memory/FTS/audit，修复后重试成功', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-tx-'));
+  const u = makeU();
+  const file = writeSocial(dir, {
+    'group:1': {
+      activeTopics: [{ text: '事务话题甲' }, { text: '事务话题乙' }, { text: '事务话题丙' }],
+    },
+  });
+  const auditBefore = u.store.listAudit(500).length;
+
+  const original = u.remember.bind(u);
+  let calls = 0;
+  u.remember = (input, opts) => {
+    calls += 1;
+    if (calls === 2) throw new Error('注入失败');
+    return original(input, opts);
+  };
+
+  assert.throws(() => migrateFromSocialV2(u, file), /注入失败/);
+  assert.equal(countMemory(u.store), 0, '三条必须整体回滚');
+  assert.equal(u.store.searchMemories({ query: '事务话题' }).length, 0, 'FTS 不应残留');
+  assert.equal(u.store.listAudit(500).length, auditBefore, 'audit 也必须一起回滚');
+
+  // 修复故障后重试：完整导入
+  u.remember = original;
+  const result = migrateFromSocialV2(u, file);
+  assert.equal(result.created, 3);
+  assert.equal(result.imported, 3);
+  assert.equal(u.store.searchMemories({ query: '事务话题' }).length, 3);
+
+  u.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('repair 审计幂等：重复 repair 不追加相同 migration-audit，新条目仍登记', () => {
+  const { dir, dbPath } = makeLegacyDb([
+    { origin_key: 'group:1' },
+    { origin_key: 'group:2' },
+    { kind: 'note', subject: 'self', text: '敏感永久', sensitivity: 2, origin_key: 'group:9' },
+  ]);
+  const store = new Store({ dbPath, now: () => FIXED_NOW });
+  store.init();
+  try {
+    const auditCount = () =>
+      store.listAudit(500).filter((row) => row.action === 'migration-audit').length;
+    const before = auditCount();
+    assert.equal(before, 1, '01 写一条、02 去重后仍应只有 1 条');
+
+    const snapshot = () =>
+      JSON.stringify(
+        store.db
+          .prepare('SELECT id, kind, text, sensitivity, expires_at, status FROM memory ORDER BY id')
+          .all()
+      );
+    const rowsBefore = snapshot();
+
+    store.repairMemoryDedup();
+    store.repairMemoryDedup();
+    assert.equal(auditCount(), before, '重复 repair 不得追加相同审计');
+    assert.equal(snapshot(), rowsBefore, '数据合并结果必须幂等');
+
+    // 新出现的敏感永久条目仍要被登记
+    store.remember({ kind: 'note', author: 'ai', text: '新的敏感永久', sensitivity: 2 });
+    store.repairMemoryDedup();
+    assert.equal(auditCount(), before + 1, '新条目应被记录一次');
+    store.repairMemoryDedup();
+    assert.equal(auditCount(), before + 1, '再次 repair 不再重复登记');
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('迁移报告持久化：重启可读、无冲突合并也记录 expiresPolicy、02 与 cli-repair 可区分', () => {
+  const { dir, dbPath } = makeLegacyDb([{}, {}]); // 完全相同的两行 → 无字段冲突
+  const s1 = new Store({ dbPath, now: () => FIXED_NOW });
+  s1.init();
+  try {
+    const rep = s1.migrationReports['2026-10-23-01-memory-dedup-key'];
+    assert.ok(rep, '01 报告应在内存视图中');
+    assert.equal(rep.mergedGroups, 1);
+    assert.equal(rep.expiresPolicies['all-null'], 1);
+    assert.equal(rep.groups.length, 1, '每个实际合并组都要有一条策略记录');
+    assert.equal(rep.groups[0].expiresPolicy, 'all-null');
+    assert.deepEqual(rep.groups[0].conflictFields, [], '无字段冲突');
+    assert.equal(
+      s1.listAudit(200).filter((row) => row.action === 'migration-merge').length,
+      0,
+      '无冲突时不写 migration-merge 审计'
+    );
+  } finally {
+    s1.close();
+  }
+
+  // 重启后仍能读取报告
+  const s2 = new Store({ dbPath, now: () => FIXED_NOW });
+  s2.init();
+  try {
+    const rep = s2.migrationReports['2026-10-23-01-memory-dedup-key'];
+    assert.ok(rep, '重启后应从 migration_report 表回填');
+    assert.equal(rep.mergedGroups, 1);
+    assert.equal(rep.expiresPolicies['all-null'], 1);
+    assert.ok(rep.runAt > 0, '报告应带执行时间');
+
+    // repair 报告与迁移报告可区分；重复 repair 不重复造报告
+    const n0 = s2.listMigrationReports(50).length;
+    s2.repairMemoryDedup();
+    const n1 = s2.listMigrationReports(50).length;
+    assert.equal(n1, n0 + 1, '第一次 cli repair 应留一条报告');
+    assert.equal(s2.migrationReports['cli-repair'].mergedGroups, 0);
+
+    s2.repairMemoryDedup();
+    assert.equal(s2.listMigrationReports(50).length, n1, '重复 repair 不重复造相同报告');
+
+    const ids = s2.listMigrationReports(50).map((r) => r.migrationId);
+    assert.ok(ids.includes('2026-10-23-01-memory-dedup-key'));
+    assert.ok(ids.includes('2026-10-24-02-merge-hardening'));
+    assert.ok(ids.includes('cli-repair'));
+  } finally {
+    s2.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ── runner ──────────────────────────────────────────────────────
 
 let passed = 0;

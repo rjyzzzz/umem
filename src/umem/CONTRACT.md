@@ -137,8 +137,16 @@ HTTP 校验器 `validateMemoryInput()` 只在请求体里**真的出现** `expir
   `extra` 浅合并补齐缺失键；冲突**写入审计**但不复制原文 ——
   `detail.conflicts[field] = { count, lengths, hashes, kept }`（hash = SHA-256 前 12 位），
   `extra` 只记冲突键名与数量。
-- 合并会额外登记「敏感且永久」的 active 条目 id（`migration-audit`），供运维复核。
-- 迁移结果记录在 `store.migrationReports`；也可用 `node src/umem/cli.js repair-dedup` 幂等重跑。
+- 合并会额外登记「敏感且永久」的 active 条目 id（`migration-audit`），供运维复核；
+  该审计按 id 去重：重复 repair **不会重复记账**，新出现的条目仍会登记一次。
+- 迁移/修复报告**持久化**在 `migration_report` 表（`migration_id` / `run_at` / `mergedGroups` /
+  `mergedRows` / `conflicts` / `permanentSensitive` / `expiresPolicies` / 每组策略 detail / `signature`）。
+  `store.migrationReports` 启动时从表回填，`store.listMigrationReports()` 可查历史。
+  每个实际发生的合并组都有一条策略记录（**即使没有字段冲突**）；同一 `migration_id` 结果完全相同时
+  不重复写报告（签名去重）。
+- 迁移与 CLI 修复共用同一实现，但报告 `migration_id` 不同
+  （`2026-10-24-02-merge-hardening` vs `cli-repair`），因此可区分。
+- 手动重跑：`node src/umem/cli.js repair-dedup`（数据、审计、报告均幂等）。
 
 > **升级前必须备份** `umem.db`、`umem.db-wal`、`umem.db-shm`。
 > 01 阶段已经合并丢失的字段值（例如被覆盖的 evidence）**无法自动恢复**；
@@ -150,7 +158,14 @@ HTTP 校验器 `validateMemoryInput()` 只在请求体里**真的出现** `expir
 导出 `SENSITIVITY`、`SENSITIVITY_NAMES`、`KINDS`、`ROLES`、`ROLE_DEFAULT_LEVEL`、
 `STATUS`、`ORIGIN_KINDS`、`defaultSensitivity()`、`levelName()`、`clampSensitivity()`。
 
-### `schema.sql`（**已由我写死，不要重新生成**）
+### `schema.sql`（**唯一 canonical，不要重新生成第二份**）
+
+- 唯一读取点：`src/umem/storage/db.js` 的 `canonicalSchemaSql()`（`new URL('../schema.sql')`）；
+  `src/memory/schema.sql` 属于独立 impressions 数据面，不是 umem core 的第二真源。
+- 结构快照：`node scripts/schema-snapshot.mjs --out tests/fixtures/schema.expected.json`；
+  `db:schema-check` 会比对 snapshot 与 fixture，并检查**列级** owner
+  （`docs/schema-owners.md` 的 `## 列级 owner`，双向无遗漏、无陈旧项）。
+- 迁移只追加；schema.sql 只描述最终形态。
 
 ### `acl.js`（**已由我写死，不要重新生成**）
 导出 `resolvePerson()`、`canRead()`、`filterReadable()`、`redactMemory()`。
@@ -189,6 +204,12 @@ SQLite 读写层。`export class Store`，构造 `new Store({ dbPath, now })`。
   → 每次 recall 写一条 audit
 - `remember(input)` → 若没给 sensitivity，用 `defaultSensitivity(input.originKind)`；写 audit
 - `forget(id, { as })` → 需要 `canRead` 否则抛错
+- `patchMemory(id, patch, { as?, actor? })` → 只改
+  `sensitivity / evidence / evidenceRef / extra / expiresAt / status`；
+  改 `kind / subject / text` → 400 `MEMORY_IMMUTABLE_FIELD`；写 `memory.patch` 审计
+- `replaceMemory(id, input, { as?, actor? })` → 同一事务内新建 + 归档旧行，
+  `extra.replaces / extra.replacedBy` 双向链接，写 `memory.replace` 审计；
+  正文相同 → 400 `MEMORY_REPLACE_UNCHANGED`，新正文已属于另一条 → 409 `MEMORY_KEY_CONFLICT`
 - `about(subject, { as, limit })` → 关于某人的全部可读记忆
 - `grant(personId, level)` / `upsertPerson(...)` / `listPersons()` / `getPerson()`
 - `stats()` / `audit(limit)`
@@ -219,6 +240,10 @@ SQLite 读写层。`export class Store`，构造 `new Store({ dbPath, now })`。
 - `POST /api/person` `{ personId, display, role, accessLevel }`
 - `POST /api/person/grant` `{ personId, accessLevel, note }`
 - `POST /api/memory` `{ kind, subject, author, text, sensitivity, originKey, originKind, evidence, evidenceRef, extra, expiresAt }`
+- `PATCH /api/memory/:id` `{ sensitivity | evidence | evidenceRef | extra | expiresAt | status }`
+  —— 正文/身份字段不可变；`status` 接受 `active/archived/restore/archive`
+- `POST /api/memory/replace` `{ id, text, ... }` —— 新建一条并归档 id 指向的旧行；正文必填且必须不同；
+  未提供的 `kind/subject/author/sensitivity/origin*/evidence*` 等字段沿用旧行（不得被校验器默认值覆盖）
 - `GET  /api/recall?as=&q=&kinds=&subject=&limit=`
 - `GET  /api/about?subject=&as=&limit=`
 - `POST /api/forget` `{ id, as }`
@@ -254,7 +279,13 @@ SQLite 读写层。`export class Store`，构造 `new Store({ dbPath, now })`。
   私聊会话用 `'qq:<对方QQ>'`，群聊会话用 `'group:<群号>'`
 - `originKey` = 会话 key；`originKind` = 私聊→`private`、群聊→`group`
 - `sensitivity` = `defaultSensitivity(originKind)`（私聊 1、群聊 0）
-- **幂等**：同一 `originKey + kind + text` 已存在则跳过，返回 `{ imported, skipped }`
+- **幂等**：同一 `(kind, subject, text)` 且 `active` 未过期已存在则跳过；
+  `deleted` / `archived` / 已过期不阻挡（交给换写语义处理）
+- **整体事务**：整个导入包在 `store.transaction()` 里，中途失败全部回滚（memory / FTS / audit / 计数）；
+  修复故障后重试可完整导入
+- **BOM 兼容**：读取时只剥离开头的 UTF-8 BOM；其他非法 JSON 仍然报错
+- **计数**：`{ imported, created, reactivated, renewed, updated, skipped, actualNew }`，
+  `imported = created + reactivated + renewed + updated`
 
 ### `cli.js`（**要生成**）
 命令行入口 `node src/umem/cli.js <命令>`，用 `process.argv` 手工解析（不要引第三方）。
@@ -270,7 +301,8 @@ remember --text "..." [--kind topic] [--author qq:x] [--subject self] [--sensiti
 recall --as qq:x [--q 关键词] [--kinds topic,thought] [--limit 20] [--json]
 list [--as qq:x] [--json]
 forget <id> --as qq:x
-migrate-socialv2 [--path D:/dsh/qq-bridge/state/social-v2.json]
+migrate-socialv2 [--path <social-v2.json>]
+repair-dedup [--db <path>] [--json]       幂等修复：重扫重复行、重建索引、打印合并/冲突/策略统计
 affinity list <会话key>
 affinity get <会话key> <QQ号>
 affinity add <会话key> <QQ号> <Δ> [--reason X]
@@ -282,7 +314,10 @@ affinity switches
 stats
 audit [--limit 50]
 ```
-默认 DB 路径 `D:/dsh/微信桥接/state/umem.db`，token 路径 `D:/dsh/微信桥接/state/umem-token`。
+
+`migrate-socialv2 --json` 输出：`imported / created / reactivated / renewed / updated / skipped / actualNew / path`。
+默认 DB 路径为当前工作目录下的 `state/umem.db`，token 路径为 `state/umem-token`；
+可用 `--db` / `--token` 或 `UMEM_DB` / `UMEM_TOKEN` 覆盖。
 输出人类可读；带 `--json` 的输出纯 JSON（便于管道）。
 
 ### `service.test.js`（**要生成**）
@@ -538,20 +573,30 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 
 **可选的能力拆分（`UMEM_ADMIN_TOKEN`）**
 
-不配置时保持单信任域（主令牌通行所有接口，**向后兼容**）。
-配置后，以下管理接口必须改用管理令牌：
+**未配置时 fail-closed**：以下 admin-only 接口一律返回
+`403 { ok:false, code:"ADMIN_TOKEN_NOT_CONFIGURED" }`；主令牌**不会**自动升级为 admin，
+只保留 service 身份（recall / memory / affinity / worldbook 读仍可用）。
+配置后，这些接口只认管理令牌；主令牌访问返回 403（`ADMIN_TOKEN_REQUIRED`）。
 
 | 接口 | 用途 |
 |---|---|
 | `POST /api/person`、`POST /api/person/grant` | 建档 / 授权 |
 | `POST /api/migrate/socialv2` | 社交库迁移 |
 | `GET /api/audit` | 审计查询 |
+| `POST /api/worldbook/entry`、`POST /api/worldbook/entry/delete` | 世界书写（默认 admin-only） |
+| `/api/worldbook/book(s)`、`/api/worldbook/book/delete` | 世界书书 CRUD |
 
-管理令牌对普通接口同样有效（已测试）；主令牌访问管理接口返回 403（`该接口需要管理令牌`）。
-启动时若未配置，会打印一次提示。
+世界书写有一个**显式**过渡期开关：`UMEM_WORLDBOOK_WRITE=main` 时 service 令牌可写，
+每次写都记 `worldbook-compat-main-write` 审计（含 token 指纹前 8 位）；其它 admin-only
+接口不因此放开。未设置该变量时默认 admin。
 
-> 部署注意：桥接当前会调用 `person/grant`。启用该变量前，要么给桥接进程配置管理令牌，
-> 要么把人员管理改走 CLI —— 否则桥接的管理命令会 403。
+启动时若未配置管理令牌，会打印一次
+`admin token not configured: admin-only endpoints disabled`；`/health` 返回
+`adminTokenConfigured:false`。
+
+> 部署注意：桥接当前会调用 `person/grant` 与世界书写。启用 admin 拆分前，要么给桥接进程
+> 配置管理令牌，要么把人员管理改走 CLI；世界书写可临时设 `UMEM_WORLDBOOK_WRITE=main`，
+> 但应按版本计划移除。
 
 ### 8.1 服务身份 vs 用户身份（两类令牌）
 
@@ -559,7 +604,7 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 |---|---|---|
 | 主令牌（`umem-token`，首次启动生成） | **服务身份**：本机可信桥接进程 | 可注入任意 `as`（真实说话人）；全部读写接口 |
 | 管理令牌（`UMEM_ADMIN_TOKEN`，可选） | **运维身份** | 管理接口 + 普通读写接口 |
-| 普通令牌（`UMEM_CLIENT_TOKEN` + `UMEM_CLIENT_AS`，可选） | **用户身份**：身份由服务端绑定 | 只能以绑定身份访问；**不能**指定 `as` / `actor` / `source`；不能访问管理接口 |
+| 普通令牌（`UMEM_CLIENT_TOKEN` + `UMEM_CLIENT_AS`，或 `UMEM_CLIENT_TOKENS`，可选） | **用户身份**：身份由服务端绑定 | 只能以绑定身份访问；**不能**指定 `as` / `actor` / `source`；不能访问管理接口 |
 
 普通令牌的判定规则（`server.js`）：
 
@@ -567,6 +612,8 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 - POST：body 里出现 `as` / `actor`（且不等于绑定身份）或 `source !== 'ai'` → 403；
   否则服务端把 `as` / `actor` 覆盖成绑定身份。
 - 配置了 `UMEM_CLIENT_TOKEN` 却没配 `UMEM_CLIENT_AS` → 启动直接抛错。
+- `UMEM_CLIENT_TOKENS` 可配置 JSON 数组 `[ {"token":"...", "as":"qq:..."}, ... ]`，
+  为团队成员提供多个固定身份；每个条目都必须同时有非空 `token` 与 `as`。
 
 **主令牌 = 服务身份 = 完全信任**：它必须能注入真实说话人，否则桥接无法工作。
 因此主令牌只应交给桥接进程，不能给插件、子代理或 AI；需要给第三方读权限时，用普通令牌。
@@ -589,6 +636,7 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 `/api/affinity/list`（全会话好感度）、`/api/affinity/switches`、
 `/api/affinity/adjust`（任何人的好感度写入，含自己）、`/api/affinity/switch`、
 所有 `/api/worldbook/*` 写入与读取、`/api/person` 与 `/api/person/grant`、
+`PATCH /api/memory/:id`、`POST /api/memory/replace`（metadata/正文修改只给服务身份或 admin）、
 `/api/migrate/socialv2`。
 
 > 为什么普通令牌连「自己的好感度」也不能写：好感度是服务端对会话的记账，
@@ -624,16 +672,22 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 | `options` | 必须是对象，序列化后 ≤ 16 KiB（`/api/worldbook/resolve`） |
 | `entryIds` | 字符串数组，≤ 200 项、单项 ≤ 64（`/api/worldbook/inject`） |
 | `turn` | 整数 0 ~ 1,000,000 |
+| `PATCH /api/memory/:id` | 只接受 `sensitivity/evidence/evidenceRef/extra/expiresAt/status`；`kind/subject/text` → 400 `MEMORY_IMMUTABLE_FIELD` |
+| `POST /api/memory/replace` | `id` 正整数；`text` 必填且必须与旧正文不同（`MEMORY_REPLACE_UNCHANGED`）；新正文已属于另一条 → 409 `MEMORY_KEY_CONFLICT` |
 | 世界书条目 | `id` 限 `[A-Za-z0-9_.:-]{1,64}`；`title` ≤ 200；`content` ≤ 64 KiB；关键词数组 ≤ 50 条 |
 
 错误码约定：
 
 - **400**：客户端输入错误（类型/长度/枚举/范围/JSON 大小），**校验失败不产生任何写入**；
 - **409**：明确的唯一约束冲突（`uq_memory_kind_subject_text`），不回显底层 SQL 细节；
+  `POST /api/memory/replace` 的新正文命中另一条记忆同样返回 `MEMORY_KEY_CONFLICT`；
 - **500**：真正的内部故障（磁盘、SQLite 损坏、FTS/事务错误等）——**不得**被伪造成 4xx。
 
-`mapError()` 的顺序：显式 `status` → `ValidationError`(400) → `UNIQUE`(409) →
-明确的权限文本(403) → 明确的「未找到」(404) → 其余一律 500（消息只回「内部错误」）。
+`mapError()` 委托 `src/shared/errors/index.js:normalizeError()`，顺序：
+显式 `status`/`code` → `ValidationError`(400) → `UNIQUE`(409) → 明确的权限文本(403) →
+明确的「未找到」(404) → 其余一律 500（消息只回「内部错误」）。
+响应固定带机器可读 `code`（如 `ADMIN_TOKEN_NOT_CONFIGURED`、`WORLDBOOK_V2_UNSUPPORTED`、
+`AUTH_FAILED`），人类可读 `error` 可以改，`code` 不随文案漂移。
 **不再**把 `/cannot|permission|unauthorized/` 之类宽泛文本判成 403。
 
 未知字段在边界被丢弃，不会透传到存储层。
@@ -641,8 +695,8 @@ AI 对「某个会话里的某个人」有一份好感度，由 **AI 自己提�
 ### 9.1 世界书 v2 字段：写入即拒绝
 
 v1 运行时只实现：关键词匹配 / `constant` / `activationLogic` / 预算裁剪 / `sessions` 与 `blockSessions` 作用域。
-以下字段**写入时一律 400 拒绝**（检查在 `service.worldBookUpsert`，同时覆盖 HTTP、CLI 与内部调用），
-绝不「保存成功但运行时不生效」：
+以下字段**写入时一律 400 `WORLDBOOK_V2_UNSUPPORTED` 拒绝**（检查在 `service.worldBookUpsert`，
+同时覆盖 HTTP、CLI 与内部调用），绝不「保存成功但运行时不生效」：
 
 - `recursive: true`
 - `maxRecursiveDepth > 0`
@@ -650,6 +704,11 @@ v1 运行时只实现：关键词匹配 / `constant` / `activationLogic` / 预�
 - `allowMultipleInGroup: true`
 - `cooldownTurns > 0`
 - `scope.groups` / `scope.speakerIds` / `scope.blockGroups` 非空
+
+字段清单/默认值/是否非默认/结构化比较的**唯一真源**是
+`src/umem/domain/worldbookCapability.js`（`WORLDBOOK_V2_FIELDS`）。`validate.normalizeWorldBookV2Input()`
+与 `service._assertWorldBookV2Unsupported()` 都从这张表派生，新增字段不再需要改两处。
+`scope` 比较使用「对象键排序 + 数组 canonical 排序」的结构化比较，键顺序不同不会被误判。
 
 **先规范化再判断**（`validate.normalizeWorldBookV2Input()`，三条路径共用）：
 
@@ -667,6 +726,21 @@ v1 运行时只实现：关键词匹配 / `constant` / `activationLogic` / 预�
 - 「默认 → 非默认」或「改成另一个非默认值」→ 仍然 400。
 
 未来实现完整 v2 时，再移除这些拒绝，并补：递归深度、互斥组优先级、冷却记账、作用域矩阵的回归测试。
+
+### 9.1.1 世界书「书」（book）CRUD 与预算
+
+`worldbook_book` 不再是空表。接口（默认 admin-only，见 §8）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/worldbook/books` | 列出书（`includeDisabled=0` 只看启用） |
+| GET | `/api/worldbook/book?id=` | 取单本；不存在 → 404 `WORLDBOOK_BOOK_NOT_FOUND` |
+| POST | `/api/worldbook/book` | 新建/全量更新（`id/title` 必填；其余缺省 = 不变） |
+| POST | `/api/worldbook/book/delete` | 删除书；**只清空条目的 `book_id`，不销毁条目** |
+
+书级 `maxEntries` 与 `charBudget` 在 `worldBookResolve` 中按 `bookId` 分组累计生效；
+禁用书下的条目不参与激活（`dropReason='book_disabled'`）。新增/更新/删除均写审计
+（`worldbook-book-create/update/delete`）。
 
 ### 9.2 启动自检
 

@@ -7,6 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { startServer, mapError, resolveMigrationPath } from './server.js';
 import { UnifiedMemory } from './service.js';
+import { migrateFromSocialV2 } from './migrate.js';
+import { migrationResultPayload } from './cli.js';
+import { shouldRunRealLlm } from '../extract/_real_llm_test.mjs';
+import { discoverTestFiles } from '../../scripts/run-tests.mjs';
 import { LIMITS } from './validate.js';
 
 const tests = [];
@@ -14,17 +18,24 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-async function setup() {
+async function setup({ adminToken = 'admin-token-for-validation' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-val-'));
   const srv = startServer({
     port: 0,
     dbPath: path.join(dir, 'umem.db'),
     tokenPath: path.join(dir, 'token'),
     now: () => 1_700_000_000_000,
+    adminToken,
   });
   await srv.ready;
   const token = fs.readFileSync(path.join(dir, 'token'), 'utf8').trim();
-  return { dir, srv, token, base: `http://127.0.0.1:${srv.port}` };
+  return {
+    dir,
+    srv,
+    token,
+    admin: adminToken,
+    base: `http://127.0.0.1:${srv.port}`,
+  };
 }
 
 async function call(base, pathname, { token, method = 'GET', body } = {}) {
@@ -183,7 +194,7 @@ test('person role 非法 → 400', async () => {
   const ctx = await setup();
   try {
     const r = await call(ctx.base, '/api/person', {
-      token: ctx.token,
+      token: ctx.admin,
       method: 'POST',
       body: { personId: 'qq:9', role: 'god' },
     });
@@ -198,7 +209,7 @@ test('世界书条目缺 title → 400', async () => {
   const ctx = await setup();
   try {
     const r = await call(ctx.base, '/api/worldbook/entry', {
-      token: ctx.token,
+      token: ctx.admin,
       method: 'POST',
       body: { id: 'e1', content: '内容' },
     });
@@ -242,11 +253,13 @@ test('分页接口统一校验 limit（1~500，拒绝 0/负数/NaN/Infinity/小�
       '/api/affinity/history?limit=',
     ];
     for (const prefix of paths) {
+      // /api/audit 是 admin-only；其余是 service 可读接口。
+      const token = prefix.startsWith('/api/audit') ? ctx.admin : ctx.token;
       for (const value of badValues) {
-        const r = await call(ctx.base, prefix + value, { token: ctx.token });
+        const r = await call(ctx.base, prefix + value, { token });
         assert.equal(r.status, 400, `${prefix}${value} 应返回 400，实际 ${r.status}`);
       }
-      const ok = await call(ctx.base, prefix + '500', { token: ctx.token });
+      const ok = await call(ctx.base, prefix + '500', { token });
       assert.equal(ok.status, 200, `${prefix}500 应合法`);
     }
   } finally {
@@ -331,7 +344,7 @@ test('世界书 v2：类型不合法时拒绝（1 / "true" / 字符串 scope）'
   const ctx = await setup();
   try {
     const r = await call(ctx.base, '/api/worldbook/entry', {
-      token: ctx.token,
+      token: ctx.admin,
       method: 'POST',
       body: { id: 'e1', title: '标题', content: '内容', recursive: 1 },
     });
@@ -355,7 +368,7 @@ test('世界书 v2 字段（recursive / 冷却 / 互斥组）在 HTTP 边界被�
     ];
     for (const extra of cases) {
       const r = await call(ctx.base, '/api/worldbook/entry', {
-        token: ctx.token,
+        token: ctx.admin,
         method: 'POST',
         body: { id: 'e1', title: '标题', content: '内容', ...extra },
       });
@@ -371,7 +384,7 @@ test('世界书：合法的 v1 条目（含 sessions 作用域）可以保存', 
   const ctx = await setup();
   try {
     const r = await call(ctx.base, '/api/worldbook/entry', {
-      token: ctx.token,
+      token: ctx.admin,
       method: 'POST',
       body: {
         id: 'e-ok',
@@ -501,7 +514,7 @@ test('迁移接口：目录内文件可迁移，目录外 403', async () => {
       'utf8'
     );
     const ok = await call(ctx.base, '/api/migrate/socialv2', {
-      token: ctx.token,
+      token: ctx.admin,
       method: 'POST',
       body: { path: good },
     });
@@ -511,7 +524,7 @@ test('迁移接口：目录内文件可迁移，目录外 403', async () => {
     const outside = path.join(outsideDir, 'social-v2.json');
     fs.writeFileSync(outside, '{}', 'utf8');
     const denied = await call(ctx.base, '/api/migrate/socialv2', {
-      token: ctx.token,
+      token: ctx.admin,
       method: 'POST',
       body: { path: outside },
     });
@@ -537,6 +550,91 @@ test('SQLite 能力自检：临时探测表不残留', () => {
   } finally {
     u.close();
   }
+});
+
+test('social-v2 迁移：UTF-8 BOM 兼容，非法 JSON 仍报错', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-bom-'));
+  const u = new UnifiedMemory({ dbPath: ':memory:' });
+  u.init();
+  const write = (name, buf) => {
+    const p = path.join(dir, name);
+    fs.writeFileSync(p, buf);
+    return p;
+  };
+  try {
+    // 无 BOM
+    const noBom = write(
+      'no-bom.json',
+      Buffer.from(JSON.stringify({ 'group:1': { activeTopics: [{ text: '无BOM话题' }] } }), 'utf8')
+    );
+    assert.equal(migrateFromSocialV2(u, noBom).created, 1);
+
+    // 带 UTF-8 BOM
+    const body = Buffer.from(
+      JSON.stringify({ 'group:2': { activeTopics: [{ text: 'BOM话题' }] } }),
+      'utf8'
+    );
+    const bom = write('bom.json', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]));
+    assert.equal(migrateFromSocialV2(u, bom).created, 1);
+
+    // BOM 只剥离开头，正文中文不受影响
+    const texts = u.store.listMemories().map((m) => m.text).sort();
+    assert.deepEqual(texts, ['BOM话题', '无BOM话题']);
+
+    // 其他非法 JSON 仍然报错
+    const bad = write('bad.json', Buffer.from('{ not json', 'utf8'));
+    assert.throws(() => migrateFromSocialV2(u, bad), /JSON|Unexpected|position/i);
+  } finally {
+    u.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI 迁移输出包含 renewed / updated / actualNew 等字段', () => {
+  const payload = migrationResultPayload(
+    {
+      imported: 2,
+      created: 1,
+      reactivated: 0,
+      renewed: 1,
+      updated: 0,
+      skipped: 3,
+      actualNew: 1,
+    },
+    '/tmp/social-v2.json'
+  );
+  assert.deepEqual(Object.keys(payload).sort(), [
+    'actualNew',
+    'created',
+    'imported',
+    'ok',
+    'path',
+    'reactivated',
+    'renewed',
+    'skipped',
+    'updated',
+  ]);
+  assert.equal(payload.renewed, 1);
+  assert.equal(payload.actualNew, 1);
+});
+
+test('真实 LLM 探针：默认跳过，仅 UMEM_REAL_LLM=1 允许', () => {
+  assert.equal(shouldRunRealLlm({}), false);
+  assert.equal(shouldRunRealLlm({ UMEM_REAL_LLM: '0' }), false);
+  assert.equal(shouldRunRealLlm({ UMEM_REAL_LLM: '1' }), true);
+});
+
+test('测试白名单：只包含 *.test.js，不含真实 LLM 探针', () => {
+  const files = discoverTestFiles();
+  assert.ok(files.length >= 11, '应发现全部测试文件');
+  for (const file of files) {
+    assert.ok(file.endsWith('.test.js'), `白名单混入非测试文件：${file}`);
+  }
+  assert.equal(
+    files.some((file) => file.includes('_real_llm_test')),
+    false,
+    '真实 LLM 探针不得进入常规测试套件'
+  );
 });
 
 // ── runner ──────────────────────────────────────────────────────

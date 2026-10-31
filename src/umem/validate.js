@@ -7,6 +7,8 @@
 //   3. 不把所有 SQLite 异常都吞成 400：真正的内部故障仍由 server 的 mapError 映射 500；
 //      只有明确的唯一约束冲突映射成 409。
 import { KINDS, ORIGIN_KINDS } from './constants.js';
+import { WORLDBOOK_V2_FIELDS } from './domain/worldbookCapability.js';
+import { ERROR_CODES } from '../shared/errors/index.js';
 
 export const LIMITS = Object.freeze({
   TEXT: 64 * 1024,
@@ -209,6 +211,105 @@ export function validateMemoryInput(body) {
   return out;
 }
 
+/** 允许原地修改的字段（正文/身份字段不可变，见计划书 §25.3）。 */
+const MEMORY_PATCHABLE_FIELDS = Object.freeze([
+  'sensitivity',
+  'evidence',
+  'evidenceRef',
+  'extra',
+  'expiresAt',
+  'status',
+]);
+
+const MEMORY_IMMUTABLE_FIELDS = Object.freeze(['kind', 'subject', 'text']);
+
+function failWithCode(code, message) {
+  const error = new ValidationError(message);
+  error.code = code;
+  throw error;
+}
+
+/**
+ * PATCH /api/memory/:id 的请求体校验。
+ *
+ * 返回只包含「确实提供且合法」的字段；`as` / `actor` 由调用方单独取。
+ * 正文 `text`、`kind`、`subject` 属于身份字段：变化即另一条记忆，必须走 replace。
+ */
+export function validateMemoryPatchInput(body) {
+  const b = requireObject('请求体', body);
+
+  for (const field of MEMORY_IMMUTABLE_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(b, field)) {
+      failWithCode(
+        ERROR_CODES.MEMORY_IMMUTABLE_FIELD,
+        `${field} 不可原地修改（正文替换请用 POST /api/memory/replace）`
+      );
+    }
+  }
+
+  const has = (key) => Object.prototype.hasOwnProperty.call(b, key);
+  const out = {};
+
+  if (has('sensitivity')) {
+    const value = validateInt('sensitivity', b.sensitivity, { min: 0, max: 3 });
+    if (value !== undefined) out.sensitivity = value;
+  }
+  if (has('evidence')) {
+    out.evidence = b.evidence === null
+      ? null
+      : validateString('evidence', b.evidence, { max: LIMITS.EVIDENCE, allowControl: true });
+  }
+  if (has('evidenceRef')) {
+    out.evidenceRef = b.evidenceRef === null
+      ? null
+      : validateString('evidenceRef', b.evidenceRef, { max: LIMITS.EVIDENCE_REF });
+  }
+  if (has('extra')) {
+    out.extra = b.extra === null
+      ? null
+      : validateJsonSize('extra', b.extra, LIMITS.EXTRA_BYTES);
+  }
+  if (has('expiresAt')) {
+    out.expiresAt = validateTimestamp('expiresAt', b.expiresAt);
+  }
+  if (has('status')) {
+    const status = validateEnum('status', b.status, ['active', 'archived', 'restore', 'archive']);
+    if (status !== undefined) {
+      out.status = status === 'active' || status === 'restore' ? 'active' : 'archived';
+    }
+  }
+
+  // 只允许表内字段；不认识的字段静默忽略（与 POST /api/memory 一致）。
+  for (const key of Object.keys(out)) {
+    if (!MEMORY_PATCHABLE_FIELDS.includes(key)) delete out[key];
+  }
+  return out;
+}
+
+/**
+ * POST /api/memory/replace 的请求体校验：`id` 指向旧行，其余字段按新建一条记忆校验。
+ * 新正文必填；正文与旧行相同由 service 拒绝（MEMORY_REPLACE_UNCHANGED）。
+ */
+export function validateMemoryReplaceInput(body) {
+  const b = requireObject('请求体', body);
+  const id = validateInt('id', b.id, { required: true, min: 1 });
+  const input = validateMemoryInput(b);
+
+  // ★ replace 的语义是「未提供的字段沿用旧行」。validateMemoryInput 会给
+  //   kind/subject/author 补默认值，并把其余字段以 undefined 键返回；如果原样
+  //   交给 service，hasOwnProperty 会把这些“校验器补的默认值”误判成调用方显式
+  //   传入，导致 HTTP replace 静默把 kind/subject/author/sensitivity 重置成默认值。
+  //   这里只保留调用方在原始 body 里真正出现过的键（text 必填，始终保留）。
+  const replaceFields = [
+    'kind', 'subject', 'author', 'sensitivity',
+    'originKey', 'originKind', 'evidence', 'evidenceRef', 'extra', 'expiresAt',
+  ];
+  for (const field of replaceFields) {
+    if (!Object.prototype.hasOwnProperty.call(b, field)) delete input[field];
+  }
+  return { id, input };
+}
+
 /** POST /api/person 的请求体校验。 */
 export function validatePersonInput(body) {
   const b = requireObject('请求体', body);
@@ -231,6 +332,24 @@ export function validateGrantInput(body) {
 }
 
 const WORLD_BOOK_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+/** POST /api/worldbook/book 的请求体校验（书是运维内容，字段少而稳定）。 */
+export function validateWorldBookBookInput(body) {
+  const b = requireObject('请求体', body);
+  const id = validateString('id', b.id, { required: true, max: 64, trim: true });
+  if (!WORLD_BOOK_ID_RE.test(id)) {
+    fail('id', '只能包含字母、数字、下划线、点、冒号或短横线（1~64 位）');
+  }
+  return {
+    id,
+    title: validateString('title', b.title, { required: true, max: LIMITS.TITLE }),
+    description: validateString('description', b.description, { max: 2000, allowControl: true }),
+    enabled: validateBool('enabled', b.enabled),
+    priority: validateInt('priority', b.priority, { min: -1000, max: 1000 }),
+    maxEntries: validateInt('maxEntries', b.maxEntries, { min: 1, max: 10000 }),
+    charBudget: validateInt('charBudget', b.charBudget, { min: 1, max: LIMITS.CONTENT }),
+  };
+}
 
 /** POST /api/worldbook/entry 的请求体校验（字段语义见 worldbook.js 的 normalizeEntryRow）。 */
 export function validateWorldBookInput(body) {
@@ -343,32 +462,30 @@ export function validateObject(name, value, { required = false, maxBytes } = {})
  */
 export function normalizeWorldBookV2Input(input = {}) {
   const out = {};
+  let scopeNormalized = false;
 
-  if (input.recursive !== undefined) {
-    out.recursive = validateBool('recursive', input.recursive);
-  }
-  if (input.allowMultipleInGroup !== undefined) {
-    out.allowMultipleInGroup = validateBool('allowMultipleInGroup', input.allowMultipleInGroup);
-  }
-  if (input.maxRecursiveDepth !== undefined) {
-    out.maxRecursiveDepth = validateInt('maxRecursiveDepth', input.maxRecursiveDepth, {
-      min: 0,
-      max: 10,
-      strict: true,
-    });
-  }
-  if (input.cooldownTurns !== undefined) {
-    out.cooldownTurns = validateInt('cooldownTurns', input.cooldownTurns, {
-      min: 0,
-      max: 1000,
-      strict: true,
-    });
-  }
-  if (input.exclusiveGroup !== undefined) {
-    out.exclusiveGroup = validateString('exclusiveGroup', input.exclusiveGroup, { max: 64 });
-  }
-  if (input.scope !== undefined) {
-    out.scope = normalizeScope(input.scope);
+  // ★ 字段清单来自 domain/worldbookCapability.js；这里只负责“类型 → 校验器”的映射。
+  //   新增 v2 字段时只改能力表，不再漏改第二处。
+  for (const spec of WORLDBOOK_V2_FIELDS) {
+    if (spec.scopeKey) {
+      if (input.scope === undefined || scopeNormalized) continue;
+      out.scope = normalizeScope(input.scope);
+      scopeNormalized = true;
+      continue;
+    }
+    if (input[spec.field] === undefined) continue;
+    const value = input[spec.field];
+    if (spec.type === 'boolean') {
+      out[spec.field] = validateBool(spec.field, value);
+    } else if (spec.type === 'integer') {
+      out[spec.field] = validateInt(spec.field, value, {
+        min: 0,
+        max: spec.field === 'cooldownTurns' ? 1000 : 10,
+        strict: true,
+      });
+    } else if (spec.type === 'string') {
+      out[spec.field] = validateString(spec.field, value, { max: 64 });
+    }
   }
 
   return out;

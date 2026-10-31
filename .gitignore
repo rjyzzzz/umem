@@ -1,9 +1,14 @@
 # 运行时与本地数据
 *.db
+*.sqlite
+*.sqlite3
 *.db-journal
 *.db-wal
 *.log
 *.jsonl
+*.tmp
+work/
+coverage/
 
 # 凭据与本地配置 —— 绝不提交
 .secrets/

@@ -15,6 +15,27 @@ CREATE TABLE IF NOT EXISTS schema_migration (
   applied_at INTEGER NOT NULL
 );
 
+-- ── 迁移/修复报告（持久化）────────────────────────────────────────
+-- 为什么单独建表：`store.migrationReports` 只在内存里，重启就丢；
+-- 而 expiresPolicy、冲突数这些诊断信息需要在事后可查（尤其是「无字段冲突」的合并组，
+-- 它们按设计不写 migration-merge 审计）。
+-- signature 用于去重：同一 migration_id 连续两次运行结果完全相同时不再堆一条记录。
+CREATE TABLE IF NOT EXISTS migration_report (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  migration_id       TEXT    NOT NULL,
+  run_at             INTEGER NOT NULL,
+  merged_groups      INTEGER NOT NULL DEFAULT 0,
+  merged_rows        INTEGER NOT NULL DEFAULT 0,
+  conflicts          INTEGER NOT NULL DEFAULT 0,
+  permanent_sensitive INTEGER NOT NULL DEFAULT 0,
+  expires_policies   TEXT    NOT NULL DEFAULT '{}',   -- JSON: {policy: count}
+  detail             TEXT    NOT NULL DEFAULT '[]',   -- JSON: [{keptId,mergedIds,expiresPolicy,...}]
+  signature          TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_migration_report_mid
+  ON migration_report(migration_id, id);
+
 -- ── 人：身份与权限 ────────────────────────────────────────────────
 -- person_id 形如 'qq:1000000001' / 'name:某群友' / 'ai' / 'system'
 CREATE TABLE IF NOT EXISTS person (

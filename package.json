@@ -1,0 +1,18 @@
+{
+  "name": "umem",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "description": "统一记忆库：跨会话记忆 + 分级权限 + 世界书 + 好感度（Node.js >= 22.5，零第三方依赖）",
+  "scripts": {
+    "test": "node scripts/run-tests.mjs",
+    "test:files": "npm --prefix plugins/umem-files test",
+    "test:meta": "node scripts/run-tests.mjs --meta-only",
+    "verify": "npm test && npm --prefix plugins/umem-files run verify",
+    "db:schema-check": "node scripts/schema-check.mjs --assert-single-sql --manifest --migration-order --snapshot --column-owners",
+    "test:real-llm": "node src/extract/_real_llm_test.mjs"
+  }
+}

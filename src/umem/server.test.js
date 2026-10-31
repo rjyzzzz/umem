@@ -12,7 +12,7 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-async function setup({ preToken, adminToken, clientToken, clientAs } = {}) {
+async function setup({ preToken, adminToken, clientToken, clientAs, worldbookWrite } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umem-srv-'));
   const dbPath = path.join(dir, 'umem.db');
   const tokenPath = path.join(dir, 'umem-token');
@@ -25,6 +25,7 @@ async function setup({ preToken, adminToken, clientToken, clientAs } = {}) {
     adminToken,
     clientToken,
     clientAs,
+    worldbookWrite,
   });
   await srv.ready;
   const token = fs.readFileSync(tokenPath, 'utf8').trim();
@@ -43,7 +44,7 @@ async function call(base, pathname, { token, method = 'GET', body } = {}) {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* 非 JSON 也照原样返回 */ }
-  return { status: res.status, json, text };
+  return { status: res.status, json, text, headers: Object.fromEntries(res.headers.entries()) };
 }
 
 async function teardown(ctx) {
@@ -58,11 +59,31 @@ test('/health 免鉴权，但只返回 ok/version（不泄露业务统计）', a
     assert.equal(r.status, 200);
     assert.equal(r.json.ok, true);
     assert.equal(typeof r.json.version, 'string');
-    assert.deepEqual(Object.keys(r.json).sort(), ['ok', 'version'], '不得再带 stats / affinity');
+    assert.deepEqual(
+      Object.keys(r.json).sort(),
+      ['adminTokenConfigured', 'ok', 'version'],
+      '只暴露存活状态与 admin 配置标记，不得带 stats / affinity'
+    );
+    assert.equal(r.json.adminTokenConfigured, false);
     assert.equal(r.text.includes('stats'), false);
     assert.equal(r.text.includes(ctx.token), false, '响应里绝不能出现 token');
+    assert.equal(r.headers['cache-control'], 'no-store');
+    assert.equal(r.headers['x-content-type-options'], 'nosniff');
   } finally {
     await teardown(ctx);
+  }
+});
+
+test('服务端设置请求生命周期上限，close 可幂等调用', async () => {
+  const ctx = await setup();
+  try {
+    assert.equal(ctx.srv.server.requestTimeout, 30_000);
+    assert.equal(ctx.srv.server.headersTimeout, 10_000);
+    assert.equal(ctx.srv.server.keepAliveTimeout, 5_000);
+    await ctx.srv.close();
+    await ctx.srv.close();
+  } finally {
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
   }
 });
 
@@ -129,6 +150,7 @@ test('配置管理令牌后：管理接口只认管理令牌，主令牌 403', a
       body: { personId: 'qq:5', accessLevel: 2 },
     });
     assert.equal(denied.status, 403);
+    assert.equal(denied.json.code, 'ADMIN_TOKEN_REQUIRED');
     assert.match(denied.json.error, /管理令牌/);
 
     const ok = await call(ctx.base, '/api/person/grant', {
@@ -154,15 +176,89 @@ test('管理令牌同时也能访问普通接口', async () => {
   }
 });
 
-test('未配置管理令牌时保持单信任域（主令牌可授权，向后兼容）', async () => {
+test('配置管理令牌后：世界书 book CRUD 仍只认 admin，主令牌 403 ADMIN_TOKEN_REQUIRED', async () => {
+  const admin = 'admin-token-for-book-auth';
+  const ctx = await setup({ adminToken: admin });
+  try {
+    const calls = [
+      ['GET', '/api/worldbook/books', undefined],
+      ['GET', '/api/worldbook/book?id=book-auth', undefined],
+      ['POST', '/api/worldbook/book', { id: 'book-auth', title: '书' }],
+      ['POST', '/api/worldbook/book/delete', { id: 'book-auth' }],
+    ];
+    for (const [method, path, body] of calls) {
+      const r = await call(ctx.base, path, { token: ctx.token, method, body });
+      assert.equal(r.status, 403, `${method} ${path} 必须 403`);
+      assert.equal(r.json.code, 'ADMIN_TOKEN_REQUIRED', `${method} ${path} code`);
+    }
+
+    // admin 可建 / 读；证明拒绝不是路由缺失
+    const created = await call(ctx.base, '/api/worldbook/book', {
+      token: admin,
+      method: 'POST',
+      body: { id: 'book-auth', title: '书' },
+    });
+    assert.equal(created.status, 200);
+    const listed = await call(ctx.base, '/api/worldbook/books', { token: admin });
+    assert.equal(listed.status, 200);
+    assert.ok(listed.json.items.some((book) => book.id === 'book-auth'));
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('未配置管理令牌时 admin-only 接口 fail-closed，错误码 ADMIN_TOKEN_NOT_CONFIGURED', async () => {
   const ctx = await setup();
   try {
-    const r = await call(ctx.base, '/api/person/grant', {
+    const adminCalls = [
+      ['GET', '/api/audit', undefined],
+      ['POST', '/api/person', { personId: 'qq:6', role: 'member' }],
+      ['POST', '/api/person/grant', { personId: 'qq:6', accessLevel: 1 }],
+      ['POST', '/api/migrate/socialv2', { path: 'x/social-v2.json' }],
+      ['POST', '/api/worldbook/entry', { id: 'e1', title: 't', content: 'c' }],
+      ['POST', '/api/worldbook/entry/delete', { id: 'e1' }],
+      // 世界书「书」CRUD 也是 admin-only；未配置 admin 时必须全部 fail-closed。
+      ['GET', '/api/worldbook/books', undefined],
+      ['GET', '/api/worldbook/book?id=book-x', undefined],
+      ['POST', '/api/worldbook/book', { id: 'book-x', title: '书' }],
+      ['POST', '/api/worldbook/book/delete', { id: 'book-x' }],
+    ];
+    for (const [method, path, body] of adminCalls) {
+      const r = await call(ctx.base, path, { token: ctx.token, method, body });
+      assert.equal(r.status, 403, `${method} ${path} 必须 403`);
+      assert.equal(r.json.code, 'ADMIN_TOKEN_NOT_CONFIGURED', `${method} ${path} code`);
+    }
+
+    // ★ 主令牌仍是 service 身份：普通读写照常，只是不能做 admin。
+    const stats = await call(ctx.base, '/api/stats', { token: ctx.token });
+    assert.equal(stats.status, 200);
+    const recall = await call(ctx.base, '/api/recall?as=qq:1', { token: ctx.token });
+    assert.equal(recall.status, 200, '主令牌保留 service 身份（可注入 as）');
+    const worldbookRead = await call(ctx.base, '/api/worldbook/list', { token: ctx.token });
+    assert.equal(worldbookRead.status, 200, '世界书读仍是 service 身份可用');
+    const health = await call(ctx.base, '/health');
+    assert.equal(health.json.adminTokenConfigured, false);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('UMEM_WORLDBOOK_WRITE=main：service 可写世界书并留兼容审计', async () => {
+  const admin = 'admin-token-for-compat';
+  const ctx = await setup({ adminToken: admin, worldbookWrite: 'main' });
+  try {
+    const entry = await call(ctx.base, '/api/worldbook/entry', {
       token: ctx.token,
       method: 'POST',
-      body: { personId: 'qq:6', accessLevel: 1 },
+      body: { id: 'e-compat', title: '设定', content: '阿露是猫' },
     });
-    assert.equal(r.status, 200);
+    assert.equal(entry.status, 200);
+
+    const audit = await call(ctx.base, '/api/audit?limit=50', { token: admin });
+    assert.equal(audit.status, 200);
+    const actions = audit.json.audit.map((row) => row.action);
+    assert.ok(actions.includes('worldbook-compat-main-write'), '必须记录过渡期兼容审计');
+    assert.ok(actions.includes('worldbook-create'));
   } finally {
     await teardown(ctx);
   }
@@ -306,8 +402,9 @@ test('普通令牌：伪造 memory author 被拒绝，正常写入 author 被强
   }
 });
 
-test('主令牌（服务身份）：桥接调用仍然正常（好感度 / 世界书）', async () => {
-  const ctx = await setup();
+test('主令牌（服务身份）：好感度照常；世界书默认 admin-only', async () => {
+  const admin = 'admin-token-for-service-test';
+  const ctx = await setup({ adminToken: admin });
   try {
     const adjust = await call(ctx.base, '/api/affinity/adjust', {
       token: ctx.token,
@@ -317,8 +414,16 @@ test('主令牌（服务身份）：桥接调用仍然正常（好感度 / 世�
     assert.equal(adjust.status, 200);
     assert.equal(adjust.json.affinity.value, 55);
 
-    const entry = await call(ctx.base, '/api/worldbook/entry', {
+    const deniedEntry = await call(ctx.base, '/api/worldbook/entry', {
       token: ctx.token,
+      method: 'POST',
+      body: { id: 'e-main', title: '设定', content: '阿露是猫' },
+    });
+    assert.equal(deniedEntry.status, 403);
+    assert.equal(deniedEntry.json.code, 'ADMIN_TOKEN_REQUIRED');
+
+    const entry = await call(ctx.base, '/api/worldbook/entry', {
+      token: admin,
       method: 'POST',
       body: { id: 'e-main', title: '设定', content: '阿露是猫' },
     });

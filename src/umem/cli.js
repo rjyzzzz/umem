@@ -3,11 +3,12 @@ import { migrateFromSocialV2 } from './migrate.js';
 import { startServer } from './server.js';
 import { ROLE_DEFAULT_LEVEL, levelName } from './constants.js';
 import { existsSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const DEFAULT_DB_PATH = 'D:/dsh/微信桥接/state/umem.db';
-const DEFAULT_TOKEN_PATH = 'D:/dsh/微信桥接/state/umem-token';
-const DEFAULT_SOCIAL_V2_PATH = 'D:/dsh/qq-bridge/state/social-v2.json';
+const DEFAULT_DB_PATH = process.env.UMEM_DB || 'state/umem.db';
+const DEFAULT_TOKEN_PATH = process.env.UMEM_TOKEN || 'state/umem-token';
+const DEFAULT_SOCIAL_V2_PATH = process.env.UMEM_SOCIAL_V2_PATH || 'state/social-v2.json';
 
 function ensureDir(p) {
   const d = dirname(p);
@@ -46,7 +47,7 @@ function usage() {
   recall --as qq:x [--q 关键词] [--kinds topic,thought] [--limit 20] [--json]
   list [--as qq:x] [--json]
   forget <id> --as qq:x
-  migrate-socialv2 [--path D:/dsh/qq-bridge/state/social-v2.json]
+  migrate-socialv2 [--path <social-v2.json>]
   repair-dedup                         幂等修复：重扫重复行并重建索引（会打印合并/冲突统计）
   affinity list <会话key>                          某会话的全部好感度
   affinity get <会话key> <QQ号>
@@ -75,6 +76,24 @@ function out(data, json) {
   } else {
     console.log(data);
   }
+}
+
+/**
+ * 迁移结果的对外载荷（`--json` 与人类可读输出共用同一形状）。
+ * 固定字段，避免 CLI 输出与 `migrate.js` 返回值悄悄漂移。
+ */
+export function migrationResultPayload(result = {}, path) {
+  return {
+    ok: true,
+    imported: result.imported,
+    created: result.created,
+    reactivated: result.reactivated,
+    renewed: result.renewed,
+    updated: result.updated,
+    skipped: result.skipped,
+    actualNew: result.actualNew,
+    path,
+  };
 }
 
 function fmtMemory(m) {
@@ -130,8 +149,21 @@ async function main() {
 
     if (cmd === 'serve') {
       const port = parseInt(flags.port || '3110', 10);
-      const { port: actualPort } = startServer({ port, dbPath, tokenPath, now: () => Date.now() });
+      const runtime = startServer({ port, dbPath, tokenPath, now: () => Date.now() });
+      const actualPort = await runtime.ready;
       console.log(`umem 服务已启动：http://127.0.0.1:${actualPort}`);
+      let shuttingDown = false;
+      const shutdown = async (signal) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        try {
+          await runtime.close();
+        } finally {
+          process.exit(signal === 'SIGINT' ? 130 : 143);
+        }
+      };
+      process.once('SIGINT', () => { void shutdown('SIGINT'); });
+      process.once('SIGTERM', () => { void shutdown('SIGTERM'); });
       return;
     }
 
@@ -272,9 +304,8 @@ async function main() {
       const path = flags.path || DEFAULT_SOCIAL_V2_PATH;
       const svc = openSvc();
       try {
-        const { imported, created, reactivated, skipped, actualNew } =
-          await migrateFromSocialV2(svc, path);
-        out({ ok: true, imported, created, reactivated, skipped, actualNew, path }, json);
+        const result = await migrateFromSocialV2(svc, path);
+        out(migrationResultPayload(result, path), json);
       } finally {
         svc.close();
       }
@@ -449,4 +480,19 @@ async function main() {
   }
 }
 
-main();
+// ★ 只有「被直接执行」时才跑 main()。
+//   与 run.js 一致：否则任何 `import { migrationResultPayload } from './cli.js'`
+//   都会连带执行 CLI 并可能 process.exit，导致测试/工具进程被杀掉。
+function isDirectRun() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return resolve(entry) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  main();
+}

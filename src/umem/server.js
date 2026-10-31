@@ -4,6 +4,9 @@ import { dirname, resolve, basename, relative, isAbsolute } from 'node:path';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { UnifiedMemory } from './service.js';
 import { migrateFromSocialV2 } from './migrate.js';
+import { authorizeAdminRequest, clientAllowed } from './http/authz.js';
+import { ERROR_CODES, normalizeError } from '../shared/errors/index.js';
+import { resolveUmemConfig } from '../shared/config/index.js';
 import {
   LIMITS,
   validateBool,
@@ -12,10 +15,13 @@ import {
   validateInt,
   validateLimit,
   validateMemoryInput,
+  validateMemoryPatchInput,
+  validateMemoryReplaceInput,
   validatePersonInput,
   validateString,
   validateStringArray,
   validateObject,
+  validateWorldBookBookInput,
   validateWorldBookInput,
 } from './validate.js';
 
@@ -76,41 +82,8 @@ function tokenMatches(provided, expected) {
   return timingSafeEqual(a, b);
 }
 
-/**
- * 普通令牌（用户身份）可访问的资源白名单。
- *
- * 设计口径：普通令牌只代表「一个具体的人」，因此只允许：
- * - 受 ACL 约束的读：recall / about；
- * - 自己的记忆写入与遗忘（author 由服务端强制为绑定身份）；
- * - 只与「自己」相关的好感度读取（personId 必须等于绑定身份）；
- * - 读取自己的 person 记录。
- *
- * 不在白名单里的（世界书写入/删除/resolve/inject、好感度开关、人员管理、
- * 迁移、统计、审计、persons 全量列表、所有人的好感度）一律 403。
- */
-export function clientAllowed(method, path, url, clientAs) {
-  if (method === 'GET') {
-    if (path === '/api/recall' || path === '/api/about') return true;
-    if (path === '/api/affinity/enabled') return true;
-    if (path === '/api/affinity' || path === '/api/affinity/person' || path === '/api/affinity/history') {
-      return url.searchParams.get('personId') === clientAs;
-    }
-    if (path.startsWith('/api/person/')) {
-      let id;
-      try {
-        id = decodeURIComponent(path.slice('/api/person/'.length));
-      } catch {
-        return false;
-      }
-      return id === clientAs;
-    }
-    return false;
-  }
-  if (method === 'POST') {
-    return path === '/api/memory' || path === '/api/forget';
-  }
-  return false;
-}
+// 兼容旧导出：白名单实现已搬到 http/authz.js。
+export { clientAllowed };
 
 function httpFail(status, message) {
   const error = new Error(message);
@@ -185,12 +158,19 @@ export function resolveMigrationPath(rawPath, allowedDirs = []) {
 function sendJson(res, status, obj) {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.end(JSON.stringify(obj));
 }
 
 // 请求体上限：本地服务也要挡，否则超大 body 能把进程内存吃光
 const MAX_BODY_BYTES = 1 << 20; // 1 MiB
 const MAX_MEMORY_TEXT = 64 * 1024; // 单条记忆正文上限
+const DEFAULT_DB_PATH = resolve(process.cwd(), 'state', 'umem.db');
+const DEFAULT_TOKEN_PATH = resolve(process.cwd(), 'state', 'umem-token');
+const REQUEST_TIMEOUT_MS = 30_000;
+const HEADERS_TIMEOUT_MS = 10_000;
+const KEEP_ALIVE_TIMEOUT_MS = 5_000;
 
 // 读取 POST JSON body
 async function readRawBody(req) {
@@ -210,80 +190,82 @@ async function readRawBody(req) {
   }
 }
 
-// 根据错误信息映射 HTTP 状态码
+// 根据错误信息映射 HTTP 状态码 + 机器可读 code。
+// 具体规则集中在 src/shared/errors/index.js，入口层只做转发。
 export function mapError(err) {
-  const msg = err?.message || String(err);
-  // ★ 优先采纳抛出方【声明的 status】：service 的 httpError / ValidationError / readBody 的 413
-  //   都自带 status，这是最可靠的依据。
-  const declared = Number(err?.status);
-  if (Number.isFinite(declared) && declared >= 400 && declared < 600) {
-    return { status: declared, message: msg };
-  }
-  if (err?.name === 'ValidationError') {
-    return { status: 400, message: msg };
-  }
-  // ★ 唯一约束冲突是客户端可纠正的（重复写入/并发），映射 409 而不是 500。
-  //   注意：只认这一种，其余 SQLite 异常仍是 500 —— 真正的内部故障不该被伪装成 4xx。
-  if (/UNIQUE constraint failed/i.test(msg)) {
-    return { status: 409, message: '记录已存在（唯一约束冲突）' };
-  }
-  // ★ 只有【明确的权限错误】才 403。
-  //   旧实现对 /权限|permission|unauthorized|cannot/ 一律 403，
-  //   于是 `cannot open database` / `cannot start a transaction` 这类内部故障
-  //   会被伪装成「权限不足」，既误导排查也掩盖了真实故障。
-  if (/^(权限不足|禁止访问|没有权限)/.test(msg)) {
-    return { status: 403, message: msg };
-  }
-  if (/^(未找到|不存在)/.test(msg)) {
-    return { status: 404, message: msg };
-  }
-  // 其余全部按内部错误处理：不回显底层 SQL/路径细节，只记日志。
-  return { status: 500, message: '内部错误' };
+  return normalizeError(err);
 }
 
-export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adminToken, clientToken, clientAs } = {}) {
-  const token = loadOrCreateToken(tokenPath);
+export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adminToken, clientToken, clientAs, clientTokens, worldbookWrite } = {}) {
+  // ★ 唯一配置解析器：CLI 参数 > 环境变量 > 配置文件 > 默认值。
+  const config = resolveUmemConfig({ env: process.env });
+  const resolvedDbPath = dbPath || config.dbPath || DEFAULT_DB_PATH;
+  const resolvedTokenPath = tokenPath || config.tokenPath || DEFAULT_TOKEN_PATH;
+  const token = loadOrCreateToken(resolvedTokenPath);
+
   // ★ 可选的管理令牌（UMEM_ADMIN_TOKEN）。
-  //   配置后：管理类接口（人员授权 / 社交库迁移 / 审计）必须用管理令牌；
-  //   不配置：保持「单信任域」，主令牌仍然通行 —— 不破坏现有桥接调用。
-  const resolvedAdminToken =
+  //   配置后：管理类接口（人员 / 迁移 / 审计 / worldbook book CRUD）必须用管理令牌；
+  //   不配置：admin-only 接口 fail-closed（403 ADMIN_TOKEN_NOT_CONFIGURED）。
+  //   ★ 主令牌【不会】自动升级为 admin；它只保留 service 身份（普通读写照常）。
+  const configuredAdminToken =
     (typeof adminToken === 'string' && adminToken.trim()) ||
-    (typeof process.env.UMEM_ADMIN_TOKEN === 'string' && process.env.UMEM_ADMIN_TOKEN.trim()) ||
+    config.adminToken ||
     null;
+  const resolvedAdminToken = configuredAdminToken;
+  const adminConfigured = resolvedAdminToken !== null;
+  // 世界书写默认 admin-only；只有显式 UMEM_WORLDBOOK_WRITE=main 才进入过渡期兼容。
+  const resolvedWorldbookWrite = String(
+    (typeof worldbookWrite === 'string' && worldbookWrite.trim()) || config.worldbookWrite || 'admin'
+  ).toLowerCase();
+  const worldbookWriteMain = resolvedWorldbookWrite === 'main';
+  if (worldbookWriteMain) {
+    console.warn('[umem] UMEM_WORLDBOOK_WRITE=main：service 令牌可写世界书（过渡期兼容，已记录审计）');
+  }
 
   // ★ 可选的【普通调用方令牌】（UMEM_CLIENT_TOKEN + UMEM_CLIENT_AS）。
   //   语义：这类调用方是「用户身份」，不允许通过 as/actor/source 指定自己的身份。
   //   服务端把身份固定成 UMEM_CLIENT_AS（按库里该人的权限裁剪可见性），
   //   于是「拿着普通令牌冒充 owner」直接 403。
   //   主令牌 = 服务身份（本机可信桥接），保留注入真实说话人的能力。
-  const resolvedClientToken =
-    (typeof clientToken === 'string' && clientToken.trim()) ||
-    (typeof process.env.UMEM_CLIENT_TOKEN === 'string' && process.env.UMEM_CLIENT_TOKEN.trim()) ||
-    null;
-  const resolvedClientAs =
-    (typeof clientAs === 'string' && clientAs.trim()) ||
-    (typeof process.env.UMEM_CLIENT_AS === 'string' && process.env.UMEM_CLIENT_AS.trim()) ||
-    null;
-  if (resolvedClientToken && !resolvedClientAs) {
+  const configuredClientTokens = Array.isArray(clientTokens)
+    ? clientTokens
+    : config.clientTokens;
+  if (!Array.isArray(configuredClientTokens) || configuredClientTokens.some((principal) => (
+    !principal
+    || typeof principal.token !== 'string'
+    || !principal.token.trim()
+    || typeof principal.as !== 'string'
+    || !principal.as.trim()
+  ))) {
+    throw new Error('clientTokens 必须是包含 token/as 字符串的数组');
+  }
+  const clientPrincipals = [
+    ...configuredClientTokens,
+    ...((typeof clientToken === 'string' && clientToken.trim()) || config.clientToken
+      ? [{
+          token: (typeof clientToken === 'string' && clientToken.trim()) || config.clientToken,
+          as: (typeof clientAs === 'string' && clientAs.trim()) || config.clientAs,
+        }]
+      : []),
+  ];
+  if (clientPrincipals.some((principal) => !principal?.token || !principal?.as)) {
     throw new Error('配置了 UMEM_CLIENT_TOKEN 时必须同时配置 UMEM_CLIENT_AS（普通令牌绑定的身份）');
   }
 
-  // 只读+管理：这些接口只给运维/CLI 用，AI 的对话链路不需要。
-  const ADMIN_PATHS = new Set(['/api/person', '/api/person/grant', '/api/migrate/socialv2', '/api/audit']);
   // 迁移文件允许目录：数据库所在目录 + 可选 UMEM_MIGRATE_DIR。
   // 真实路径解析与符号链接检查在 resolveMigrationPath() 里做。
   const migrateDirs = [];
-  if (dbPath) migrateDirs.push(dirname(resolve(String(dbPath))));
-  if (process.env.UMEM_MIGRATE_DIR) migrateDirs.push(resolve(process.env.UMEM_MIGRATE_DIR));
-  const svc = new UnifiedMemory({ dbPath, now, affinity });
+  if (resolvedDbPath) migrateDirs.push(dirname(resolve(String(resolvedDbPath))));
+  if (config.migrateDir) migrateDirs.push(resolve(config.migrateDir));
+  const svc = new UnifiedMemory({ dbPath: resolvedDbPath, now, affinity });
   // ★ 必须在这里建表。schema.sql 全是 IF NOT EXISTS，重复调用安全。
   //   漏了这步的话，指向全新 dbPath 起服务会全线 500（no such table: person）——
   //   生产一直没暴露，只因我总是先手动跑过 cli.js init。冒烟测试抓到的。
   svc.init();
 
-  // 没配管理令牌时明确告知：这是「单信任域」，管理接口与桥接同一个令牌。
-  if (!resolvedAdminToken) {
-    console.warn('[umem] 未配置 UMEM_ADMIN_TOKEN：管理接口沿用主令牌（单信任域，见 CONTRACT §8）。');
+  // 没配管理令牌时明确告知：admin-only 接口已禁用（主令牌不会升级为 admin）。
+  if (!adminConfigured) {
+    console.warn('[umem] admin token not configured: admin-only endpoints disabled');
   }
 
   async function handler(req, res) {
@@ -297,7 +279,11 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       //   「哪个会话有多少人、关系温度怎么分布」—— 这些是业务情报，不是健康状态。
       //   要看统计请走鉴权的 /api/stats。
       if (req.method === 'GET' && path === '/health') {
-        return sendJson(res, 200, { ok: true, version: VERSION });
+        return sendJson(res, 200, {
+          ok: true,
+          version: VERSION,
+          adminTokenConfigured: adminConfigured,
+        });
       }
 
       // 鉴权
@@ -305,24 +291,46 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const isMainToken = tokenMatches(provided, token);
       const isAdminToken = resolvedAdminToken ? tokenMatches(provided, resolvedAdminToken) : false;
-      const isClientToken = resolvedClientToken ? tokenMatches(provided, resolvedClientToken) : false;
+      const clientPrincipal = clientPrincipals.find((principal) => tokenMatches(provided, principal.token));
+      const isClientToken = Boolean(clientPrincipal);
+      const resolvedClientAs = clientPrincipal?.as ?? null;
       if (!isMainToken && !isAdminToken && !isClientToken) {
-        return sendJson(res, 403, { ok: false, error: '鉴权失败' });
+        return sendJson(res, 403, { ok: false, code: ERROR_CODES.AUTH_FAILED, error: '鉴权失败' });
       }
-      // 管理接口：普通令牌永远不可用；配置了管理令牌时，主令牌也不可用。
-      if (ADMIN_PATHS.has(path)) {
-        if (isClientToken) {
-          return sendJson(res, 403, { ok: false, error: '管理接口不允许普通调用方访问' });
-        }
-        if (resolvedAdminToken && !isAdminToken) {
-          return sendJson(res, 403, { ok: false, error: '该接口需要管理令牌（UMEM_ADMIN_TOKEN）' });
-        }
+      // 管理接口：未配置 admin token → fail-closed；配置后只认 admin token。
+      // 主令牌（service）不会自动升级为 admin。
+      const adminDecision = authorizeAdminRequest({
+        pathname: path,
+        isAdminToken,
+        isClientToken,
+        isMainToken,
+        adminConfigured,
+        worldbookWriteMain,
+      });
+      if (!adminDecision.allowed) {
+        return sendJson(res, adminDecision.status, {
+          ok: false,
+          code: adminDecision.code,
+          error: adminDecision.message,
+        });
+      }
+      if (adminDecision.via === 'compat-main') {
+        svc.store.audit({
+          actor: 'service',
+          action: 'worldbook-compat-main-write',
+          target: path,
+          detail: {
+            path,
+            tokenFingerprint8: createHash('sha256').update(provided).digest('hex').slice(0, 8),
+          },
+        });
       }
 
       // ★ 普通令牌的资源白名单：只允许「自己的身份 + 受 ACL 约束的读写」。
       if (isClientToken && !clientAllowed(req.method, path, url, resolvedClientAs)) {
         return sendJson(res, 403, {
           ok: false,
+          code: ERROR_CODES.CLIENT_PATH_DENIED,
           error: '普通令牌无权访问该接口（资源范围见 CONTRACT §8.2）',
         });
       }
@@ -395,6 +403,36 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
         const input = validateMemoryInput(await readScopedBody());
         const memory = svc.remember(input);
         return sendJson(res, 200, { ok: true, memory });
+      }
+
+      // ── 记忆 metadata 修改 / 正文替换（P3 唯一写路径）─────────────
+      // 正文不可原地改：PATCH 只接受 sensitivity/evidence/evidenceRef/extra/expiresAt/status；
+      // 改正文必须走 replace（新建 + 归档旧行，同一事务）。
+      const memoryPatchMatch = path.match(/^\/api\/memory\/(\d+)$/);
+      if (req.method === 'PATCH' && memoryPatchMatch) {
+        const body = await readScopedBody();
+        const id = validateInt('id', memoryPatchMatch[1], { required: true, min: 1 });
+        const patch = validateMemoryPatchInput(body);
+        const memory = svc.patchMemory(id, patch, {
+          as: validateIdentity('as', body.as),
+          actor: validateIdentity('actor', body.actor),
+        });
+        return sendJson(res, 200, { ok: true, memory });
+      }
+
+      if (req.method === 'POST' && path === '/api/memory/replace') {
+        const body = await readScopedBody();
+        const { id, input } = validateMemoryReplaceInput(body);
+        const result = svc.replaceMemory(id, input, {
+          as: validateIdentity('as', body.as),
+          actor: validateIdentity('actor', body.actor),
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          memory: result.memory,
+          replaced: result.replaced,
+          outcome: result.outcome,
+        });
       }
 
       if (req.method === 'GET' && path === '/api/recall') {
@@ -566,6 +604,37 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       // ── 世界书（World Book）────────────────────────────────────────
       // 设计稿 §6.1。鉴权沿用上面的 token 机制（走到这里说明已经过了鉴权）。
 
+      // 书的 CRUD（admin-only，见 http/authz.js）
+      if (req.method === 'GET' && path === '/api/worldbook/books') {
+        return sendJson(res, 200, {
+          ok: true,
+          items: svc.worldBookBookList({
+            includeDisabled: url.searchParams.get('includeDisabled') !== '0',
+            limit: validateLimit(url.searchParams.get('limit')),
+          }),
+        });
+      }
+
+      if (req.method === 'GET' && path === '/api/worldbook/book') {
+        const id = validateString('id', url.searchParams.get('id'), {
+          required: true,
+          max: 64,
+          trim: true,
+        });
+        return sendJson(res, 200, { ok: true, book: svc.worldBookBookGet(id) });
+      }
+
+      if (req.method === 'POST' && path === '/api/worldbook/book') {
+        const input = validateWorldBookBookInput(await readScopedBody());
+        return sendJson(res, 200, { ok: true, book: svc.worldBookBookUpsert(input) });
+      }
+
+      if (req.method === 'POST' && path === '/api/worldbook/book/delete') {
+        const body = await readScopedBody();
+        const id = validateString('id', body.id, { required: true, max: 64, trim: true });
+        return sendJson(res, 200, { ok: true, ...svc.worldBookBookDelete(id) });
+      }
+
       if (req.method === 'GET' && path === '/api/worldbook/list') {
         const items = svc.worldBookList({
           bookId: validateString('bookId', url.searchParams.get('bookId') || undefined, { max: 64 }),
@@ -636,12 +705,18 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
 
       return sendJson(res, 404, { ok: false, error: '未找到接口' });
     } catch (err) {
-      const { status, message } = mapError(err);
-      return sendJson(res, status, { ok: false, error: message });
+      const { status, code, message } = mapError(err);
+      return sendJson(res, status, { ok: false, code, error: message });
     }
   }
 
   const server = createServer(handler);
+  // Team-facing deployments should put this localhost service behind a
+  // reverse proxy/VPN. These limits also protect local callers from slowloris
+  // and sockets that remain open after a request has stalled.
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.headersTimeout = HEADERS_TIMEOUT_MS;
+  server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
 
   // ★ 过期记忆清理：启动一次 + 之后每小时一次。
   //   以前 purgeExpired() 只有单测在调，线上根本没人跑 —— 于是 expires_at 形同虚设，
@@ -657,6 +732,7 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
   sweep();
   const purgeTimer = setInterval(sweep, 60 * 60 * 1000);
   purgeTimer.unref?.();
+  let closed = false;
   // ★ listen() 是异步的。若调用方【解构】port（const { port } = startServer(...)），
   //   会在 listen 完成前就读 getter，拿到 null 后回退成传入值（传 0 时就是 0）——
   //   冒烟测试踩到 EADDRNOTAVAIL。用 ready 明确等待真实端口。
@@ -673,11 +749,19 @@ export function startServer({ port = 3110, dbPath, tokenPath, now, affinity, adm
       return server.address()?.port || port;
     },
     close() {
-      return new Promise((resolve, reject) => {
+      if (closed) return Promise.resolve();
+      closed = true;
+      clearInterval(purgeTimer);
+      return new Promise((resolveClose, reject) => {
+        if (!server.listening) {
+          svc.close();
+          resolveClose();
+          return;
+        }
         server.close((err) => {
           svc.close();
           if (err) reject(err);
-          else resolve();
+          else resolveClose();
         });
       });
     },

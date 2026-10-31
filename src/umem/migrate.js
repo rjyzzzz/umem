@@ -5,27 +5,40 @@ import { defaultSensitivity } from './constants.js';
  * 把桥接 social-v2.json 导入统一记忆库。
  *
  * ★ 去重语义必须与 `remember()` 完全一致，否则会出现「迁移重复导入」或「该导的没导」：
- *   - 键是 **(kind, subject, text)**，且只把 `status='active'` 视为「已存在」；
+ *   - 键是 **(kind, subject, text)**，且只把「`status='active'` 且未过期」视为「已存在」；
  *   - `deleted` 行不算已存在：它不会被 remember() 复活，应允许新建一条；
  *   - `archived` / 已过期行也不算已存在：交给 remember() 按当前重写语义处理
  *     （archived 会重新激活，过期会续期），而不是被旧行挡住。
+ *
+ * ★ 整个导入在【一个事务】里（`store.transaction()`，可重入，remember() 内部事务会加入）：
+ *   中途任意条目失败时，memory / FTS / audit 与计数全部回滚，不会留下「导入了一半」的库；
+ *   修复故障后重新导入即可完整成功。
  *
  * 计数含义（每个字段都必须准确）：
  *   - imported    真正写入（created + reactivated + renewed + updated）的条数
  *   - created     新增行数
  *   - reactivated 把 archived 行重新激活的条数
  *   - renewed     把「已过期但仍 active」的行续期的条数
+ *   - updated     命中 active 行并更新（正常迁移路径不应出现，仅并发/特殊情况下可能）
  *   - skipped     已有 active **且未过期** 行、跳过的条数
  *   - actualNew   created 的别名，保留旧字段名
  *
- * @param {UnifiedMemory} svc
+ * @param {{store:{transaction:Function, db:object}, remember:Function, now?:Function}} svc
  * @param {string} socialV2Path
- * @returns {{imported:number, created:number, reactivated:number, skipped:number, actualNew:number}}
+ * @returns {{imported:number, created:number, reactivated:number, renewed:number,
+ *            updated:number, skipped:number, actualNew:number}}
  */
 export function migrateFromSocialV2(svc, socialV2Path) {
-  const raw = readFileSync(socialV2Path, 'utf8');
+  let raw = readFileSync(socialV2Path, 'utf8');
+  // ★ 只剥离开头的 UTF-8 BOM（Windows 工具常见）；正文里的正常 Unicode 字符一个不动。
+  if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
   const data = JSON.parse(raw);
 
+  // 事务失败会抛出，调用方拿到的是异常而不是「部分成功的计数」。
+  return svc.store.transaction(() => importSessions(svc, data));
+}
+
+function importSessions(svc, data) {
   // 与 remember() 的去重键一致；★ 只有「active 且未过期」才算已存在。
   //   已过期但仍 active 的记录必须交给 remember() 续期，否则迁移会把它当成"已导入"跳过，
   //   过期数据永远留在库里不可见。
@@ -35,7 +48,14 @@ export function migrateFromSocialV2(svc, socialV2Path) {
       'AND (expires_at IS NULL OR expires_at > ?) LIMIT 1'
   );
 
-  const counts = { imported: 0, created: 0, reactivated: 0, renewed: 0, skipped: 0 };
+  const counts = {
+    imported: 0,
+    created: 0,
+    reactivated: 0,
+    renewed: 0,
+    updated: 0,
+    skipped: 0,
+  };
 
   const importOne = (input) => {
     svc.remember(input, {
@@ -44,6 +64,7 @@ export function migrateFromSocialV2(svc, socialV2Path) {
         if (outcome === 'created') counts.created += 1;
         else if (outcome === 'reactivated') counts.reactivated += 1;
         else if (outcome === 'renewed') counts.renewed += 1;
+        else if (outcome === 'updated') counts.updated += 1;
       },
     });
   };
@@ -157,6 +178,7 @@ export function migrateFromSocialV2(svc, socialV2Path) {
     created: counts.created,
     reactivated: counts.reactivated,
     renewed: counts.renewed,
+    updated: counts.updated,
     skipped: counts.skipped,
     actualNew: counts.created,
   };

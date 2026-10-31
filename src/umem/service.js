@@ -11,6 +11,17 @@ import { resolvePerson, canRead, filterReadable, redactMemory } from './acl.js';
 import { defaultSensitivity, clampSensitivity, ROLES } from './constants.js';
 import { selectForPrompt } from './select.js';
 import { normalizeWorldBookV2Input } from './validate.js';
+import { findUnsupportedWorldBookV2Fields } from './domain/worldbookCapability.js';
+import {
+  deleteBook,
+  getBook,
+  listBooks,
+  upsertBook,
+} from './services/worldbookService.js';
+import {
+  patchMemory as patchMemoryEntry,
+  replaceMemory as replaceMemoryEntry,
+} from './services/memoryService.js';
 import {
   ACTIVATION_LOGICS,
   parseKeywordList,
@@ -38,9 +49,10 @@ const NOOP_LOG_WINDOW_MS = 60 * 60 * 1000;
 /** 会话 key 的合法形状。好感度按会话存档，来历不明的 key 一律拒收。 */
 const ORIGIN_KEY_RE = /^(group|private):\d+$/;
 
-function httpError(message, status) {
+function httpError(message, status, code) {
   const err = new Error(message);
   err.status = status;
+  if (code) err.code = code;
   return err;
 }
 
@@ -212,6 +224,26 @@ export class UnifiedMemory {
     });
 
     return { ok: true };
+  }
+
+  /**
+   * 修改 metadata / lifecycle（正文不可变）。唯一入口见 services/memoryService.js。
+   * @param {number} id
+   * @param {object} patch sensitivity|evidence|evidenceRef|extra|expiresAt|status
+   * @param {{as?:string, actor?:string}} [opts]
+   */
+  patchMemory(id, patch, { as, actor } = {}) {
+    return patchMemoryEntry(this.store, { id, patch, as, actor });
+  }
+
+  /**
+   * 用新正文替换旧记忆（新建 + 归档旧行，同一事务）。
+   * @param {number} id
+   * @param {object} input 新的记忆字段（text 必填）
+   * @param {{as?:string, actor?:string}} [opts]
+   */
+  replaceMemory(id, input, { as, actor } = {}) {
+    return replaceMemoryEntry(this.store, { id, input, as, actor });
   }
 
   upsertPerson(input = {}) {
@@ -542,6 +574,25 @@ export class UnifiedMemory {
     return this.store.listWorldBookEntries({ bookId, q, limit, includeDisabled });
   }
 
+  // ── 世界书「书」（book）CRUD ─────────────────────────────────────
+  // book 是可选的运维分组；entry.bookId 为 null 时不受书级预算限制。
+  worldBookBookList(options = {}) {
+    return listBooks(this.store, options);
+  }
+
+  worldBookBookGet(id) {
+    return getBook(this.store, id);
+  }
+
+  /** 新建或全量更新一本书（id/title 必填，其余字段缺省 = 不变）。 */
+  worldBookBookUpsert(input = {}) {
+    return upsertBook(this.store, input);
+  }
+
+  worldBookBookDelete(id) {
+    return deleteBook(this.store, id);
+  }
+
   /**
    * 新建/更新条目。输入校验必须在这里做 ——
    * 否则脏数据落库后，每轮唤醒都要为它跑一遍匹配逻辑，而且查不出是谁写坏的。
@@ -617,44 +668,14 @@ export class UnifiedMemory {
     // ★ 先规范化 + 类型校验：`1` / `'true'` / 错误的 scope 形状都必须在这里被拒，
     //   不能依赖 `=== true` 的严格比较 —— 内部调用会绕过它。
     const v2 = normalizeWorldBookV2Input(payload);
-    const stored = existing ?? {};
-    const storedScope = stored.scope && typeof stored.scope === 'object' ? stored.scope : {};
-    const same = (incoming, storedValue) =>
-      JSON.stringify(incoming) === JSON.stringify(storedValue ?? null);
-
-    const problems = [];
-
-    if (v2.recursive === true && stored.recursive !== true) problems.push('recursive');
-    if (
-      v2.maxRecursiveDepth > 0 &&
-      Number(stored.maxRecursiveDepth ?? 0) !== v2.maxRecursiveDepth
-    ) {
-      problems.push('maxRecursiveDepth');
-    }
-    const exclusive = v2.exclusiveGroup == null ? '' : String(v2.exclusiveGroup).trim();
-    if (exclusive !== '' && String(stored.exclusiveGroup ?? '').trim() !== exclusive) {
-      problems.push('exclusiveGroup');
-    }
-    if (v2.allowMultipleInGroup === true && stored.allowMultipleInGroup !== true) {
-      problems.push('allowMultipleInGroup');
-    }
-    if (v2.cooldownTurns > 0 && Number(stored.cooldownTurns ?? 0) !== v2.cooldownTurns) {
-      problems.push('cooldownTurns');
-    }
-
-    if (v2.scope) {
-      for (const key of ['groups', 'speakerIds', 'blockGroups']) {
-        const incoming = v2.scope[key];
-        if (Array.isArray(incoming) && incoming.length > 0 && !same(incoming, storedScope[key])) {
-          problems.push(`scope.${key}`);
-        }
-      }
-    }
+    // ★ 字段清单、默认值、结构化比较全部来自 domain/worldbookCapability.js。
+    const problems = findUnsupportedWorldBookV2Fields(v2, existing);
 
     if (problems.length > 0) {
       throw httpError(
         `当前版本不支持世界书 v2 字段：${problems.join(', ')}（v1 仅实现关键词/常驻/预算/会话作用域）`,
-        400
+        400,
+        'WORLDBOOK_V2_UNSUPPORTED'
       );
     }
   }
@@ -683,6 +704,17 @@ export class UnifiedMemory {
     const text = typeof scanText === 'string' ? scanText : String(scanText ?? '');
     const key = originKey ? String(originKey) : '';
 
+    // 书级预算：只对有 bookId 的条目生效；禁用书下的条目不参与激活。
+    const books = this.store.listWorldBookBooks({ includeDisabled: true, limit: 500 });
+    const bookBudgets = new Map();
+    const disabledBooks = new Set();
+    for (const book of books) {
+      if (!book.enabled) disabledBooks.add(book.id);
+      if (book.maxEntries != null || book.charBudget != null) {
+        bookBudgets.set(book.id, { maxEntries: book.maxEntries, charBudget: book.charBudget });
+      }
+    }
+
     const prefilterLimit = Number(options.ftsPrefilterLimit) || 120;
     const candidates = this.store.searchWorldBookCandidates(text, prefilterLimit);
     const constants = this.store.listConstantWorldBookEntries();
@@ -692,14 +724,25 @@ export class UnifiedMemory {
     // 但 evaluateEntry 会白跑一遍，而且 dropped 里会出现重复项，诊断时容易误导。
     const seen = new Set();
     const entries = [];
+    const disabledBookDropped = [];
     for (const e of [...constants, ...candidates]) {
       const id = String(e?.id ?? '');
       if (id && seen.has(id)) continue;
       if (id) seen.add(id);
+      if (e?.bookId && disabledBooks.has(String(e.bookId))) {
+        disabledBookDropped.push({ entry: e, dropReason: 'book_disabled' });
+        continue;
+      }
       entries.push(e);
     }
 
-    const result = resolveEntries({ entries, scanText: text, originKey: key, options });
+    const result = resolveEntries({
+      entries,
+      scanText: text,
+      originKey: key,
+      options: { ...options, bookBudgets },
+    });
+    result.dropped.push(...disabledBookDropped);
 
     let recorded = 0;
     if (record && result.activated.length > 0) {

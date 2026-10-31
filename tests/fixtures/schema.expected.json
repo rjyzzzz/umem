@@ -1,0 +1,917 @@
+{
+  "schemaHash": "6541135864c045b531e0bc3714c6fbd7bc05aeee08015f8ef3723b35cce1dc75",
+  "tables": [
+    {
+      "name": "affinity",
+      "sql": "CREATE TABLE affinity (\n  origin_key    TEXT    NOT NULL,              -- 会话 key：private:xx / group:xx\n  person_id     TEXT    NOT NULL,              -- 'qq:<QQ号>'（与 person.person_id 对齐，不设外键）\n  value         INTEGER NOT NULL DEFAULT 50,\n  first_seen_at INTEGER NOT NULL,\n  updated_at    INTEGER NOT NULL,\n  PRIMARY KEY (origin_key, person_id),\n  CHECK (value BETWEEN 0 AND 100)\n)",
+      "columns": [
+        {
+          "name": "origin_key",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "person_id",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 2
+        },
+        {
+          "name": "value",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "50",
+          "primaryKey": 0
+        },
+        {
+          "name": "first_seen_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "updated_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "affinity_log",
+      "sql": "CREATE TABLE affinity_log (\n  id         INTEGER PRIMARY KEY AUTOINCREMENT,\n  at         INTEGER NOT NULL,\n  origin_key TEXT    NOT NULL,\n  person_id  TEXT    NOT NULL,\n  before_v   INTEGER NOT NULL,\n  after_v    INTEGER NOT NULL,\n  proposed   INTEGER NOT NULL,                 -- 提案值（delta 或 absolute）\n  applied    INTEGER NOT NULL,                 -- 实际落地的变化量\n  cap        INTEGER NOT NULL,                 -- 当次生效的角色上限\n  capped_by  TEXT,                             -- null | delta | daily | role | range\n  reason     TEXT,                             -- AI 给的理由（人类可读）\n  actor      TEXT    NOT NULL,                 -- 发起人：'ai' | person_id | 'system'\n  source     TEXT    NOT NULL DEFAULT 'ai',    -- ai | owner | system\n  CHECK (source IN ('ai','owner','system')),\n  CHECK (capped_by IS NULL OR capped_by IN ('delta','daily','role','range'))\n)",
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "origin_key",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "person_id",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "before_v",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "after_v",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "proposed",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "applied",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "cap",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "capped_by",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "reason",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "actor",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "source",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'ai'",
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "affinity_switch",
+      "sql": "CREATE TABLE affinity_switch (\n  scope      TEXT PRIMARY KEY,\n  enabled    INTEGER NOT NULL,\n  note       TEXT,\n  updated_at INTEGER NOT NULL,\n  CHECK (enabled IN (0,1))\n)",
+      "columns": [
+        {
+          "name": "scope",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "enabled",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "note",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "updated_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "audit",
+      "sql": "CREATE TABLE audit (\n  id      INTEGER PRIMARY KEY AUTOINCREMENT,\n  at      INTEGER NOT NULL,\n  actor   TEXT    NOT NULL,   -- 以谁的身份\n  action  TEXT    NOT NULL,   -- recall | about | write | update | forget | grant | person | affinity | affinity-switch\n  target  TEXT,               -- 操作对象（记忆 id / person_id / 关键词）\n  detail  TEXT                -- JSON 补充：命中数、被隐藏数等\n)",
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "actor",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "action",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "target",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "detail",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "memory",
+      "sql": "CREATE TABLE memory (\n  id            INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind          TEXT    NOT NULL,                    -- topic|thought|impression|fact|event|note\n  subject       TEXT    NOT NULL DEFAULT 'self',     -- 关于谁：'self' | person_id | 'name:xx'\n  author        TEXT    NOT NULL,                    -- 谁产生的：person_id | 'ai' | 'system'\n  text          TEXT    NOT NULL,                    -- 正文\n  sensitivity   INTEGER NOT NULL DEFAULT 0,          -- 0 普通 1 隐私 2 机密 3 敏感\n  origin_key    TEXT,                                -- 来源会话 key：private:xx / group:xx\n  origin_kind   TEXT,                                -- private | group | manual | imported\n  evidence      TEXT,                                -- 原文逐字片段（可选，不许改写）\n  evidence_ref  TEXT,                                -- 原始出处（会话/消息 id）\n  extra         TEXT,                                -- JSON：participants/pendingQuestion/motivation 等\n  created_at    INTEGER NOT NULL,\n  updated_at    INTEGER NOT NULL,\n  last_used_at  INTEGER,\n  expires_at    INTEGER,                             -- 给 pendingThought 之类设过期\n  status        TEXT    NOT NULL DEFAULT 'active',   -- active | archived | deleted\n  CHECK (kind IN ('topic','thought','impression','fact','event','note')),\n  CHECK (sensitivity BETWEEN 0 AND 3),\n  CHECK (status IN ('active','archived','deleted'))\n)",
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "kind",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "subject",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'self'",
+          "primaryKey": 0
+        },
+        {
+          "name": "author",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "text",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "sensitivity",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "origin_key",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "origin_kind",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "evidence",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "evidence_ref",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "extra",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "created_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "updated_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "last_used_at",
+          "type": "INTEGER",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "expires_at",
+          "type": "INTEGER",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "status",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'active'",
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "memory_fts",
+      "sql": "CREATE VIRTUAL TABLE memory_fts USING fts5(\n  text_tokens,\n  content='',\n  contentless_delete=1,\n  tokenize='unicode61'\n)",
+      "columns": [
+        {
+          "name": "text_tokens",
+          "type": "",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "migration_report",
+      "sql": "CREATE TABLE migration_report (\n  id                 INTEGER PRIMARY KEY AUTOINCREMENT,\n  migration_id       TEXT    NOT NULL,\n  run_at             INTEGER NOT NULL,\n  merged_groups      INTEGER NOT NULL DEFAULT 0,\n  merged_rows        INTEGER NOT NULL DEFAULT 0,\n  conflicts          INTEGER NOT NULL DEFAULT 0,\n  permanent_sensitive INTEGER NOT NULL DEFAULT 0,\n  expires_policies   TEXT    NOT NULL DEFAULT '{}',   -- JSON: {policy: count}\n  detail             TEXT    NOT NULL DEFAULT '[]',   -- JSON: [{keptId,mergedIds,expiresPolicy,...}]\n  signature          TEXT    NOT NULL\n)",
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "migration_id",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "run_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "merged_groups",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "merged_rows",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "conflicts",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "permanent_sensitive",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "expires_policies",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'{}'",
+          "primaryKey": 0
+        },
+        {
+          "name": "detail",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'[]'",
+          "primaryKey": 0
+        },
+        {
+          "name": "signature",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "person",
+      "sql": "CREATE TABLE person (\n  person_id     TEXT PRIMARY KEY,\n  display       TEXT,\n  role          TEXT    NOT NULL DEFAULT 'member',   -- owner | member | stranger\n  access_level  INTEGER NOT NULL DEFAULT 0,          -- 可读的最高敏感度 0..3\n  note          TEXT,\n  created_at    INTEGER NOT NULL,\n  updated_at    INTEGER NOT NULL,\n  CHECK (role IN ('owner','member','stranger')),\n  CHECK (access_level BETWEEN 0 AND 3)\n)",
+      "columns": [
+        {
+          "name": "person_id",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "display",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "role",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'member'",
+          "primaryKey": 0
+        },
+        {
+          "name": "access_level",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "note",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "created_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "updated_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "schema_migration",
+      "sql": "CREATE TABLE schema_migration (\n  id         TEXT PRIMARY KEY,\n  applied_at INTEGER NOT NULL\n)",
+      "columns": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "applied_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "worldbook_book",
+      "sql": "CREATE TABLE worldbook_book (\n  id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT DEFAULT '',\n  enabled INTEGER NOT NULL DEFAULT 1, priority INTEGER NOT NULL DEFAULT 0,\n  max_entries INTEGER, char_budget INTEGER,\n  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL\n)",
+      "columns": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "title",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "description",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": "''",
+          "primaryKey": 0
+        },
+        {
+          "name": "enabled",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "1",
+          "primaryKey": 0
+        },
+        {
+          "name": "priority",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "max_entries",
+          "type": "INTEGER",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "char_budget",
+          "type": "INTEGER",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "created_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "updated_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "worldbook_entry",
+      "sql": "CREATE TABLE worldbook_entry (\n  id TEXT PRIMARY KEY,\n  book_id TEXT,\n  title TEXT NOT NULL,\n  enabled INTEGER NOT NULL DEFAULT 1,\n  content TEXT NOT NULL,                     -- 命中后注入的正文\n  primary_keywords TEXT NOT NULL DEFAULT '[]',   -- JSON 数组\n  secondary_keywords TEXT NOT NULL DEFAULT '[]',\n  activation_logic TEXT NOT NULL DEFAULT 'all_primary',\n      -- all_primary | any_primary | any_primary_and_secondary | any\n  constant INTEGER NOT NULL DEFAULT 0,       -- 常驻：不需要关键词\n  recursive INTEGER NOT NULL DEFAULT 0,\n  max_recursive_depth INTEGER NOT NULL DEFAULT 0,\n  case_sensitive INTEGER NOT NULL DEFAULT 0,\n  whole_word INTEGER NOT NULL DEFAULT 0,\n  regex INTEGER NOT NULL DEFAULT 0,\n  exclusive_group TEXT,\n  allow_multiple_in_group INTEGER NOT NULL DEFAULT 0,\n  priority INTEGER NOT NULL DEFAULT 0,\n  sort_order INTEGER NOT NULL DEFAULT 0,\n  char_budget INTEGER,\n  cooldown_turns INTEGER NOT NULL DEFAULT 0,\n  min_activation_score INTEGER NOT NULL DEFAULT 0,\n  scope_json TEXT NOT NULL DEFAULT '{}',\n  tags TEXT NOT NULL DEFAULT '[]',\n  notes TEXT DEFAULT '',\n  source TEXT DEFAULT 'manual',              -- manual | import | card-split\n  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL\n)",
+      "columns": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "book_id",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "title",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "enabled",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "1",
+          "primaryKey": 0
+        },
+        {
+          "name": "content",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "primary_keywords",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'[]'",
+          "primaryKey": 0
+        },
+        {
+          "name": "secondary_keywords",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'[]'",
+          "primaryKey": 0
+        },
+        {
+          "name": "activation_logic",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'all_primary'",
+          "primaryKey": 0
+        },
+        {
+          "name": "constant",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "recursive",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "max_recursive_depth",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "case_sensitive",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "whole_word",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "regex",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "exclusive_group",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "allow_multiple_in_group",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "priority",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "sort_order",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "char_budget",
+          "type": "INTEGER",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "cooldown_turns",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "min_activation_score",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        },
+        {
+          "name": "scope_json",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'{}'",
+          "primaryKey": 0
+        },
+        {
+          "name": "tags",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": "'[]'",
+          "primaryKey": 0
+        },
+        {
+          "name": "notes",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": "''",
+          "primaryKey": 0
+        },
+        {
+          "name": "source",
+          "type": "TEXT",
+          "notNull": false,
+          "defaultValue": "'manual'",
+          "primaryKey": 0
+        },
+        {
+          "name": "created_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "updated_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "worldbook_fts",
+      "sql": "CREATE VIRTUAL TABLE worldbook_fts USING fts5(\n  entry_id UNINDEXED, tokens, tokenize='unicode61'\n)",
+      "columns": [
+        {
+          "name": "entry_id",
+          "type": "",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "tokens",
+          "type": "",
+          "notNull": false,
+          "defaultValue": null,
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    },
+    {
+      "name": "worldbook_injection",
+      "sql": "CREATE TABLE worldbook_injection (\n  origin_key TEXT NOT NULL,                  -- 会话 key（group:xxx / private:xxx）\n  entry_id TEXT NOT NULL,\n  last_turn INTEGER NOT NULL,                -- 该会话的回合序号\n  last_injected_at INTEGER NOT NULL,\n  inject_count INTEGER NOT NULL DEFAULT 0,\n  PRIMARY KEY (origin_key, entry_id)\n)",
+      "columns": [
+        {
+          "name": "origin_key",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 1
+        },
+        {
+          "name": "entry_id",
+          "type": "TEXT",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 2
+        },
+        {
+          "name": "last_turn",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "last_injected_at",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": null,
+          "primaryKey": 0
+        },
+        {
+          "name": "inject_count",
+          "type": "INTEGER",
+          "notNull": true,
+          "defaultValue": "0",
+          "primaryKey": 0
+        }
+      ],
+      "foreignKeys": []
+    }
+  ],
+  "indexes": [
+    {
+      "name": "idx_affinity_log_scope",
+      "table": "affinity_log",
+      "sql": "CREATE INDEX idx_affinity_log_scope ON affinity_log(origin_key, person_id, at)"
+    },
+    {
+      "name": "idx_affinity_origin",
+      "table": "affinity",
+      "sql": "CREATE INDEX idx_affinity_origin ON affinity(origin_key, value DESC)"
+    },
+    {
+      "name": "idx_affinity_person",
+      "table": "affinity",
+      "sql": "CREATE INDEX idx_affinity_person ON affinity(person_id)"
+    },
+    {
+      "name": "idx_audit_actor",
+      "table": "audit",
+      "sql": "CREATE INDEX idx_audit_actor ON audit(actor, at)"
+    },
+    {
+      "name": "idx_audit_at",
+      "table": "audit",
+      "sql": "CREATE INDEX idx_audit_at    ON audit(at)"
+    },
+    {
+      "name": "idx_memory_author",
+      "table": "memory",
+      "sql": "CREATE INDEX idx_memory_author      ON memory(author)"
+    },
+    {
+      "name": "idx_memory_expires",
+      "table": "memory",
+      "sql": "CREATE INDEX idx_memory_expires     ON memory(expires_at)"
+    },
+    {
+      "name": "idx_memory_kind",
+      "table": "memory",
+      "sql": "CREATE INDEX idx_memory_kind        ON memory(kind, status)"
+    },
+    {
+      "name": "idx_memory_origin",
+      "table": "memory",
+      "sql": "CREATE INDEX idx_memory_origin      ON memory(origin_key)"
+    },
+    {
+      "name": "idx_memory_subject",
+      "table": "memory",
+      "sql": "CREATE INDEX idx_memory_subject     ON memory(subject, status)"
+    },
+    {
+      "name": "idx_migration_report_mid",
+      "table": "migration_report",
+      "sql": "CREATE INDEX idx_migration_report_mid\n  ON migration_report(migration_id, id)"
+    },
+    {
+      "name": "idx_worldbook_entry_book",
+      "table": "worldbook_entry",
+      "sql": "CREATE INDEX idx_worldbook_entry_book ON worldbook_entry(book_id, enabled)"
+    },
+    {
+      "name": "idx_worldbook_entry_enabled",
+      "table": "worldbook_entry",
+      "sql": "CREATE INDEX idx_worldbook_entry_enabled ON worldbook_entry(enabled, priority DESC)"
+    },
+    {
+      "name": "idx_worldbook_injection_origin",
+      "table": "worldbook_injection",
+      "sql": "CREATE INDEX idx_worldbook_injection_origin ON worldbook_injection(origin_key)"
+    }
+  ]
+}
