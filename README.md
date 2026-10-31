@@ -34,6 +34,9 @@ npm run test:files
 团队部署按 [`docs/团队部署清单.md`](docs/团队部署清单.md) 执行；它包含多用户令牌、反向代理、
 备份、文件插件 ownerScope 和发布前检查要求。
 
+桌面端已拆到独立仓库 `rjyzzzz/umem-desktop`。桌面端负责 Pi SDK、Windows 界面、模型配置
+和用户交互；本仓库继续负责 umem 核心服务与 `umem-files`。
+
 ---
 
 ## 技术底座
