@@ -1,4 +1,7 @@
 # 运行时与本地数据
+/state/
+umem-token
+*.db-shm
 *.db
 *.sqlite
 *.sqlite3
